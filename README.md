@@ -4,6 +4,10 @@ A caching layer that sits in front of the Claude API and answers **semantically 
 
 **Stack:** Python · FastAPI · Redis · OpenAI embeddings · FAISS · Claude API
 
+![Dashboard: hit rate, dollars saved and per-request latency updating as requests arrive](docs/dashboard.gif)
+
+<sub>Recorded with simulated traffic: offline embedder, a stub model with realistic latency and token counts, priced at Claude Opus 5.5 rates. Re-record it with `python scripts/record_dashboard_gif.py`.</sub>
+
 ```
             ┌────────────────────────────── POST /v1/chat ───────────────────────────────┐
             │                                                                            │
