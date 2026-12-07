@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Semantic Cache · Dashboard</title>
+<style>
+  :root {
+    color-scheme: light;
+    --surface-0: #f6f6f4; --surface-1: #ffffff; --border: #e4e4e0;
+    --text-primary: #191919; --text-secondary: #666666; --grid: #ececea;
+    --series-1: #257de0; --series-2: #f47230;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --surface-0: #111111; --surface-1: #191919; --border: #2c2c2c;
+      --text-primary: #efefef; --text-secondary: #9c9c9c; --grid: #262626;
+      --series-1: #338ced; --series-2: #e76624;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+         background: var(--surface-0); color: var(--text-primary); }
+  main { max-width: 1120px; margin: 0 auto; padding: 28px 20px 48px; }
+  header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+  h1 { font-size: 20px; margin: 0; letter-spacing: -0.01em; }
+  .meta { color: var(--text-secondary); font-size: 13px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; margin: 20px 0; }
+  .tile, .panel { background: var(--surface-1); border: 1px solid var(--border); border-radius: 10px; }
+  .tile { padding: 14px 16px; }
+  .tile .label { color: var(--text-secondary); font-size: 12px; }
+  .tile .value { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
+  .tile .sub { color: var(--text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .panel { padding: 16px; margin-bottom: 12px; position: relative; }
+  .panel h2 { font-size: 14px; margin: 0 0 4px; }
+  .panel .hint { color: var(--text-secondary); font-size: 12px; margin: 0 0 8px; }
+  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--text-secondary); margin-bottom: 6px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  svg { display: block; width: 100%; overflow: visible; }
+  svg text { fill: var(--text-secondary); font-size: 11px; font-variant-numeric: tabular-nums; }
+  .tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--border);
+         border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 4px 16px rgba(0,0,0,.12);
+         opacity: 0; transition: opacity .08s; max-width: 280px; z-index: 2; }
+  .tip b { font-variant-numeric: tabular-nums; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--text-secondary); font-weight: 500; font-size: 12px; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  td.prompt { max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+  .badge i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .empty { color: var(--text-secondary); padding: 24px 0; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Semantic cache</h1>
+    <span class="meta" id="meta">loading…</span>
+  </header>
+
+  <section class="tiles" aria-label="Key numbers">
+    <div class="tile"><div class="label">Hit rate</div><div class="value" id="hit-rate">–</div><div class="sub" id="hit-sub"></div></div>
+    <div class="tile"><div class="label">Saved on LLM calls</div><div class="value" id="saved">–</div><div class="sub" id="tokens-saved"></div></div>
+    <div class="tile"><div class="label">Net saved (minus embeddings)</div><div class="value" id="net">–</div><div class="sub" id="emb-spend"></div></div>
+    <div class="tile"><div class="label">LLM spend (misses)</div><div class="value" id="spend">–</div><div class="sub" id="requests"></div></div>
+    <div class="tile"><div class="label">Avg latency on a hit</div><div class="value" id="lat-hit">–</div><div class="sub" id="lat-miss"></div></div>
+  </section>
+
+  <section class="panel">
+    <h2>Cumulative dollars saved</h2>
+    <p class="hint">Most recent requests, oldest on the left.</p>
+    <svg id="savings" height="200" role="img" aria-label="Cumulative dollars saved over recent requests"></svg>
+    <div class="tip" id="tip-savings"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Latency per request</h2>
+    <div class="legend"><span><i style="background:var(--series-1)"></i>Cache hit</span><span><i style="background:var(--series-2)"></i>Miss (model call)</span></div>
+    <svg id="latency" height="170" role="img" aria-label="Latency per recent request, hits and misses"></svg>
+    <div class="tip" id="tip-latency"></div>
+  </section>
+
+  <section class="panel">
+    <h2>Recent requests</h2>
+    <table>
+      <thead><tr><th>Time</th><th>Result</th><th>Prompt</th><th class="num">Similarity</th><th class="num">Latency</th><th class="num">Cost</th><th class="num">Saved</th></tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const usd = (v) => v >= 1 ? "$" + v.toFixed(2) : "$" + v.toFixed(v >= 0.01 ? 3 : 5);
+const ms = (v) => v >= 1000 ? (v / 1000).toFixed(2) + " s" : Math.round(v) + " ms";
+const time = (ts) => new Date(ts * 1000).toLocaleTimeString();
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const NS = "http://www.w3.org/2000/svg";
+const el = (tag, attrs) => { const n = document.createElementNS(NS, tag); for (const k in attrs) n.setAttribute(k, attrs[k]); return n; };
+const label = (attrs, text) => { const t = el("text", attrs); t.textContent = text; return t; };
+
+function niceMax(v) { if (v <= 0) return 1; const p = 10 ** Math.floor(Math.log10(v)); return Math.ceil(v / p) * p; }
+
+function grid(svg, w, h, pad, max, fmt) {
+  for (let i = 0; i <= 4; i++) {
+    const y = pad.t + (h - pad.t - pad.b) * (1 - i / 4);
+    svg.append(el("line", { x1: pad.l, x2: w - pad.r, y1: y, y2: y, stroke: "var(--grid)", "stroke-width": 1 }));
+    svg.append(label({ x: pad.l - 6, y: y + 4, "text-anchor": "end" }, fmt(max * i / 4)));
+  }
+}
+
+function showTip(tip, panel, x, y, html) {
+  tip.innerHTML = html; tip.style.opacity = 1;
+  tip.style.left = Math.min(Math.max(x + 12, 8), panel.clientWidth - tip.offsetWidth - 8) + "px";
+  tip.style.top = (y - 10) + "px";
+}
+
+function empty(svg, w, h) { svg.append(label({ x: w / 2, y: h / 2, "text-anchor": "middle" }, "No requests yet")); }
+
+function drawSavings(events) {
+  const svg = $("savings"), tip = $("tip-savings"), panel = svg.parentElement;
+  svg.replaceChildren();
+  const w = svg.clientWidth, h = 200, pad = { t: 14, r: 12, b: 14, l: 60 };
+  if (!events.length) return empty(svg, w, h);
+  let acc = 0; const pts = events.map((e) => ({ e, v: (acc += e.saved_usd || 0) }));
+  const max = niceMax(acc), n = pts.length;
+  const X = (i) => pad.l + (n === 1 ? 0 : (w - pad.l - pad.r) * i / (n - 1));
+  const Y = (v) => pad.t + (h - pad.t - pad.b) * (1 - v / max);
+  grid(svg, w, h, pad, max, usd);
+  svg.append(el("path", { d: pts.map((p, i) => `${i ? "L" : "M"}${X(i)},${Y(p.v)}`).join(""), fill: "none",
+    stroke: "var(--series-1)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" }));
+  svg.append(label({ x: X(n - 1), y: Y(acc) - 8, "text-anchor": "end", style: "fill:var(--text-primary);font-weight:600" }, usd(acc)));
+  const cross = el("line", { y1: pad.t, y2: h - pad.b, stroke: "var(--text-secondary)", "stroke-width": 1, "stroke-dasharray": "3 3", opacity: 0 });
+  const dot = el("circle", { r: 4, fill: "var(--series-1)", stroke: "var(--surface-1)", "stroke-width": 2, opacity: 0 });
+  const hit = el("rect", { x: pad.l - 8, y: 0, width: w - pad.l - pad.r + 16, height: h, fill: "transparent" });
+  svg.append(cross, dot, hit);
+  hit.addEventListener("mousemove", (ev) => {
+    const mx = ev.clientX - svg.getBoundingClientRect().left;
+    const i = Math.max(0, Math.min(n - 1, Math.round((mx - pad.l) / ((w - pad.l - pad.r) / Math.max(1, n - 1)))));
+    const p = pts[i];
+    cross.setAttribute("x1", X(i)); cross.setAttribute("x2", X(i)); cross.setAttribute("opacity", 1);
+    dot.setAttribute("cx", X(i)); dot.setAttribute("cy", Y(p.v)); dot.setAttribute("opacity", 1);
+    showTip(tip, panel, X(i) + 16, Y(p.v) + 40,
+      `<div>${time(p.e.ts)} · ${p.e.hit ? "hit" : "miss"}</div><div>Cumulative saved <b>${usd(p.v)}</b></div>` +
+      (p.e.hit ? `<div>This request saved <b>${usd(p.e.saved_usd)}</b></div>` : ""));
+  });
+  hit.addEventListener("mouseleave", () => { tip.style.opacity = 0; cross.setAttribute("opacity", 0); dot.setAttribute("opacity", 0); });
+}
+
+function drawLatency(events) {
+  const svg = $("latency"), tip = $("tip-latency"), panel = svg.parentElement;
+  svg.replaceChildren();
+  const w = svg.clientWidth, h = 170, pad = { t: 10, r: 12, b: 10, l: 60 };
+  if (!events.length) return empty(svg, w, h);
+  const max = niceMax(Math.max(...events.map((e) => e.latency_ms)));
+  grid(svg, w, h, pad, max, ms);
+  const slot = (w - pad.l - pad.r) / events.length, bw = Math.max(2, Math.min(18, slot - 2)), base = h - pad.b;
+  events.forEach((e, i) => {
+    const x = pad.l + i * slot + (slot - bw) / 2, bh = Math.max(1, (base - pad.t) * e.latency_ms / max);
+    const r = Math.min(4, bw / 2, bh), y = base - bh;
+    svg.append(el("path", { // rounded data end, square on the baseline
+      d: `M${x},${base}V${y + r}Q${x},${y} ${x + r},${y}H${x + bw - r}Q${x + bw},${y} ${x + bw},${y + r}V${base}Z`,
+      fill: e.hit ? "var(--series-1)" : "var(--series-2)" }));
+    const target = el("rect", { x: pad.l + i * slot, y: pad.t, width: slot, height: base - pad.t, fill: "transparent" });
+    target.addEventListener("mousemove", () => showTip(tip, panel, x + bw + 16, y + 40,
+      `<div>${time(e.ts)} · <b>${e.hit ? "cache hit" : "miss"}</b></div><div>Latency <b>${ms(e.latency_ms)}</b></div>` +
+      (e.hit ? `<div>Similarity <b>${e.similarity.toFixed(3)}</b></div>` : "") + `<div>${esc(e.prompt)}</div>`));
+    target.addEventListener("mouseleave", () => { tip.style.opacity = 0; });
+    svg.append(target);
+  });
+}
+
+function drawTable(events) {
+  const rows = events.slice().reverse().slice(0, 25);
+  $("rows").innerHTML = rows.length ? rows.map((e) => `<tr>
+    <td>${time(e.ts)}</td>
+    <td><span class="badge"><i style="background:${e.hit ? "var(--series-1)" : "var(--series-2)"}"></i>${e.hit ? "Hit" : "Miss"}</span></td>
+    <td class="prompt" title="${esc(e.prompt)}">${esc(e.prompt)}</td>
+    <td class="num">${e.similarity == null ? "–" : e.similarity.toFixed(3)}</td>
+    <td class="num">${ms(e.latency_ms)}</td>
+    <td class="num">${usd(e.cost_usd)}</td>
+    <td class="num">${e.hit ? usd(e.saved_usd) : "–"}</td></tr>`).join("")
+    : `<tr><td colspan="7" class="empty">Send a request to POST /v1/chat to see it here.</td></tr>`;
+}
+
+let last = null;
+function render() {
+  if (!last) return;
+  const { summary: s, events } = last;
+  const ordered = events.slice().reverse(); // oldest first
+  $("meta").textContent = `${s.model} · threshold ${s.threshold} · ${s.cache_entries} cached entries · updated ${new Date().toLocaleTimeString()}`;
+  $("hit-rate").textContent = (s.hit_rate * 100).toFixed(1) + "%";
+  $("hit-sub").textContent = `${s.hits} hits / ${s.misses} misses`;
+  $("saved").textContent = usd(s.saved_usd);
+  $("tokens-saved").textContent = `${s.tokens_saved.toLocaleString()} tokens not sent to the model`;
+  $("net").textContent = usd(s.net_saved_usd);
+  $("emb-spend").textContent = `embeddings cost ${usd(s.embedding_spend_usd)}`;
+  $("spend").textContent = usd(s.llm_spend_usd);
+  $("requests").textContent = `${s.requests} requests total`;
+  $("lat-hit").textContent = s.hits ? ms(s.avg_hit_latency_ms) : "–";
+  $("lat-miss").textContent = s.misses ? `vs ${ms(s.avg_miss_latency_ms)} on a miss` : "";
+  drawSavings(ordered); drawLatency(ordered); drawTable(ordered);
+}
+
+async function refresh() {
+  try {
+    last = await (await fetch("/api/metrics?events=200")).json();
+    render();
+  } catch (err) {
+    $("meta").textContent = "could not load metrics: " + err;
+  }
+}
+refresh();
+setInterval(refresh, 5000);
+window.addEventListener("resize", render);
+</script>
+</body>
+</html>

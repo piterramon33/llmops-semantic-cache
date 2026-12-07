@@ -1,0 +1,42 @@
+"""Runtime configuration, read from environment variables (or a .env file)."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8", extra="ignore")
+
+    # --- Infrastructure ---------------------------------------------------
+    redis_url: str = "redis://localhost:6379/0"
+    redis_prefix: str = "semcache"
+
+    # --- Embeddings (OpenAI) ----------------------------------------------
+    # "openai" for production; "hashing" is an offline bag-of-words embedder for demos and tests.
+    embedder: str = Field(default="openai", pattern="^(openai|hashing)$")
+    embedding_model: str = "text-embedding-3-small"
+    embedding_dim: int = 1536
+    # USD per 1M input tokens. Check https://openai.com/api/pricing and override if it changes.
+    embedding_price_per_mtok: float = 0.02
+
+    # --- LLM (Claude) -----------------------------------------------------
+    claude_model: str = "claude-opus-5-5"
+    claude_effort: str = Field(default="medium", pattern="^(low|medium|high|xhigh|max)$")
+    claude_max_tokens: int = 16000
+    # USD per 1M tokens for claude_model. Defaults are Claude Opus 5.5 list prices.
+    llm_input_price_per_mtok: float = 4.00
+    llm_output_price_per_mtok: float = 20.00
+
+    # --- Cache behaviour --------------------------------------------------
+    similarity_threshold: float = Field(default=0.92, ge=0.0, le=1.0)
+    cache_ttl_seconds: int = 7 * 24 * 3600  # 0 disables expiry
+    recent_events: int = 200  # how many request events the dashboard keeps
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

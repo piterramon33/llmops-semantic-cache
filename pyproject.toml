@@ -1,0 +1,29 @@
+[project]
+name = "llmops-semantic-cache"
+version = "0.1.0"
+description = "Semantic caching layer for LLM calls: OpenAI embeddings + FAISS + Redis in front of the Claude API, with a hit-rate and savings dashboard."
+readme = "README.md"
+requires-python = ">=3.11,<3.15"  # faiss-cpu has no wheel for 3.15 yet
+license = { text = "MIT" }
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.30",
+    "pydantic-settings>=2.4",
+    "redis>=5.0",
+    "faiss-cpu>=1.8",
+    "numpy>=1.26",
+    "openai>=1.50",
+    "anthropic>=2.17",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-asyncio>=0.24", "httpx>=0.27", "fakeredis>=2.26"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+filterwarnings = ["ignore::DeprecationWarning:faiss.*"]
+
+[tool.setuptools]
+packages = ["app"]

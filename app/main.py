@@ -1,0 +1,126 @@
+"""FastAPI gateway: POST /v1/chat goes through the semantic cache; /dashboard shows the savings."""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Literal
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, RedirectResponse
+from pydantic import BaseModel, Field, model_validator
+
+from .cache import CacheResult, Pricing, SemanticCache
+from .config import Settings, get_settings
+
+log = logging.getLogger("semcache")
+STATIC = Path(__file__).parent / "static"
+
+
+class Message(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1)
+
+
+class ChatRequest(BaseModel):
+    prompt: str | None = Field(default=None, description="Shortcut for a single user message")
+    messages: list[Message] | None = None
+    system: str | None = None
+    threshold: float | None = Field(default=None, ge=0.0, le=1.0, description="Override the similarity threshold")
+    bypass_cache: bool = False
+
+    @model_validator(mode="after")
+    def _one_input(self) -> "ChatRequest":
+        if (self.prompt is None) == (self.messages is None):
+            raise ValueError("send exactly one of 'prompt' or 'messages'")
+        if self.messages is not None and (not self.messages or self.messages[-1].role != "user"):
+            raise ValueError("'messages' must end with a user turn")
+        return self
+
+    def as_messages(self) -> list[dict]:
+        if self.prompt is not None:
+            return [{"role": "user", "content": self.prompt}]
+        return [m.model_dump() for m in self.messages or []]
+
+
+def build_cache(settings: Settings) -> SemanticCache:
+    from redis.asyncio import Redis
+
+    from .embeddings import HashingEmbedder, OpenAIEmbedder
+    from .llm import ClaudeClient
+    from .store import RedisStore
+    from .vector_index import VectorIndex
+
+    if settings.embedder == "hashing":
+        embedder = HashingEmbedder()
+    else:
+        embedder = OpenAIEmbedder(settings.embedding_model, settings.embedding_dim, settings.embedding_price_per_mtok)
+    store = RedisStore(
+        Redis.from_url(settings.redis_url), settings.redis_prefix, settings.cache_ttl_seconds, settings.recent_events
+    )
+    return SemanticCache(
+        embedder=embedder,
+        index=VectorIndex(embedder.dim),
+        store=store,
+        llm=ClaudeClient(settings.claude_model, settings.claude_effort, settings.claude_max_tokens),
+        pricing=Pricing(settings.llm_input_price_per_mtok, settings.llm_output_price_per_mtok, embedder.price_per_mtok),
+        threshold=settings.similarity_threshold,
+    )
+
+
+def create_app(cache: SemanticCache | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        app.state.cache = cache or build_cache(get_settings())
+        loaded = await app.state.cache.rebuild_index()
+        log.info("semantic cache ready: %d entries loaded from Redis", loaded)
+        yield
+        await app.state.cache.store.redis.aclose()
+
+    app = FastAPI(title="LLMOps Semantic Cache", version="0.1.0", lifespan=lifespan)
+
+    def get_cache(request: Request) -> SemanticCache:
+        return request.app.state.cache
+
+    @app.post("/v1/chat")
+    async def chat(body: ChatRequest, request: Request) -> CacheResult:
+        try:
+            return await get_cache(request).complete(
+                body.as_messages(), system=body.system, threshold=body.threshold, bypass_cache=body.bypass_cache
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/metrics")
+    async def metrics(request: Request, events: int = 100) -> dict:
+        cache = get_cache(request)
+        return {"summary": await cache.summary(), "events": await cache.store.events(min(events, 500))}
+
+    @app.delete("/api/cache")
+    async def clear_cache(request: Request, reset_metrics: bool = False) -> dict:
+        cache = get_cache(request)
+        deleted = await cache.clear()
+        if reset_metrics:
+            await cache.store.reset_metrics()
+        return {"deleted_entries": deleted, "metrics_reset": reset_metrics}
+
+    @app.get("/healthz")
+    async def healthz(request: Request) -> dict:
+        cache = get_cache(request)
+        await cache.store.redis.ping()
+        return {"status": "ok", "cache_entries": cache.index.size, "namespaces": cache.index.namespaces}
+
+    @app.get("/dashboard", include_in_schema=False)
+    async def dashboard() -> FileResponse:
+        return FileResponse(STATIC / "dashboard.html")
+
+    @app.get("/", include_in_schema=False)
+    async def root() -> RedirectResponse:
+        return RedirectResponse("/dashboard")
+
+    return app
+
+
+logging.basicConfig(level=logging.INFO)
+app = create_app()
