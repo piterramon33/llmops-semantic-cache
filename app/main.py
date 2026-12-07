@@ -61,7 +61,7 @@ def build_cache(settings: Settings) -> SemanticCache:
     )
     return SemanticCache(
         embedder=embedder,
-        index=VectorIndex(embedder.dim),
+        index=VectorIndex(embedder.dim, settings.faiss_threads),
         store=store,
         llm=ClaudeClient(settings.claude_model, settings.claude_effort, settings.claude_max_tokens),
         pricing=Pricing(settings.llm_input_price_per_mtok, settings.llm_output_price_per_mtok, embedder.price_per_mtok),

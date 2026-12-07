@@ -93,8 +93,8 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
-const usd = (v) => v >= 1 ? "$" + v.toFixed(2) : "$" + v.toFixed(v >= 0.01 ? 3 : 5);
-const ms = (v) => v >= 1000 ? (v / 1000).toFixed(2) + " s" : Math.round(v) + " ms";
+const usd = (v) => v === 0 ? "$0" : v >= 1 ? "$" + v.toFixed(2) : "$" + v.toFixed(v >= 0.01 ? 3 : 5);
+const ms = (v) => v >= 1000 ? (v / 1000).toFixed(2) + " s" : v >= 10 ? Math.round(v) + " ms" : v.toFixed(1) + " ms";
 const time = (ts) => new Date(ts * 1000).toLocaleTimeString();
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 const NS = "http://www.w3.org/2000/svg";
@@ -154,11 +154,19 @@ function drawLatency(events) {
   svg.replaceChildren();
   const w = svg.clientWidth, h = 170, pad = { t: 10, r: 12, b: 10, l: 60 };
   if (!events.length) return empty(svg, w, h);
-  const max = niceMax(Math.max(...events.map((e) => e.latency_ms)));
-  grid(svg, w, h, pad, max, ms);
-  const slot = (w - pad.l - pad.r) / events.length, bw = Math.max(2, Math.min(18, slot - 2)), base = h - pad.b;
+  // Log scale: hits (~1 ms) and model calls (~seconds) differ by 3+ orders of magnitude.
+  const lo = 0.1, hiExp = Math.max(1, Math.ceil(Math.log10(Math.max(...events.map((e) => e.latency_ms), 1))));
+  const span = hiExp - Math.log10(lo), base = h - pad.b;
+  const Y = (v) => base - (base - pad.t) * (Math.log10(Math.max(v, lo)) - Math.log10(lo)) / span;
+  for (let p = Math.log10(lo); p <= hiExp; p++) {
+    const y = Y(10 ** p);
+    svg.append(el("line", { x1: pad.l, x2: w - pad.r, y1: y, y2: y, stroke: "var(--grid)", "stroke-width": 1 }));
+    svg.append(label({ x: pad.l - 6, y: y + 4, "text-anchor": "end" }, p < 0 ? "0.1 ms" : ms(10 ** p)));
+  }
+  svg.append(label({ x: w - pad.r, y: pad.t - 2, "text-anchor": "end" }, "log scale"));
+  const slot = (w - pad.l - pad.r) / events.length, bw = Math.max(2, Math.min(18, slot - 2));
   events.forEach((e, i) => {
-    const x = pad.l + i * slot + (slot - bw) / 2, bh = Math.max(1, (base - pad.t) * e.latency_ms / max);
+    const x = pad.l + i * slot + (slot - bw) / 2, bh = Math.max(1, base - Y(e.latency_ms));
     const r = Math.min(4, bw / 2, bh), y = base - bh;
     svg.append(el("path", { // rounded data end, square on the baseline
       d: `M${x},${base}V${y + r}Q${x},${y} ${x + r},${y}H${x + bw - r}Q${x + bw},${y} ${x + bw},${y + r}V${base}Z`,

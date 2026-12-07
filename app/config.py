@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     similarity_threshold: float = Field(default=0.92, ge=0.0, le=1.0)
     cache_ttl_seconds: int = 7 * 24 * 3600  # 0 disables expiry
     recent_events: int = 200  # how many request events the dashboard keeps
+    faiss_threads: int = 1  # OpenMP threads for FAISS; 1 is fastest for single-query search
 
 
 @lru_cache

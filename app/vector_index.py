@@ -17,7 +17,12 @@ import numpy as np
 
 
 class VectorIndex:
-    def __init__(self, dim: int) -> None:
+    def __init__(self, dim: int, omp_threads: int = 1) -> None:
+        # The cache searches one vector at a time. Spinning up FAISS's OpenMP thread pool for a
+        # single query costs hundreds of ms on some machines; one thread answers in microseconds.
+        # Note: this setting is process-wide.
+        if omp_threads > 0:
+            faiss.omp_set_num_threads(omp_threads)
         self.dim = dim
         self._indexes: dict[str, faiss.IndexIDMap] = {}
         self._lock = threading.Lock()
