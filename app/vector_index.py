@@ -1,0 +1,67 @@
+"""Step 02 - nearest-neighbour search over cached prompt embeddings with FAISS.
+
+One exact inner-product index per cache namespace (model + system prompt + prior turns), so a
+prompt can only ever match prompts that were asked in the same context. Vectors are unit length,
+so the inner product is the cosine similarity.
+
+The index lives in process memory and is rebuilt from Redis on startup; Redis is the source of
+truth. Run the API with a single worker (or put one cache service behind your gateway).
+"""
+
+from __future__ import annotations
+
+import threading
+
+import faiss
+import numpy as np
+
+
+class VectorIndex:
+    def __init__(self, dim: int) -> None:
+        self.dim = dim
+        self._indexes: dict[str, faiss.IndexIDMap] = {}
+        self._lock = threading.Lock()
+
+    def _index_for(self, namespace: str) -> faiss.IndexIDMap:
+        index = self._indexes.get(namespace)
+        if index is None:
+            index = faiss.IndexIDMap(faiss.IndexFlatIP(self.dim))
+            self._indexes[namespace] = index
+        return index
+
+    def add(self, namespace: str, entry_id: int, vector: np.ndarray) -> None:
+        vec = np.asarray(vector, dtype=np.float32).reshape(1, -1)
+        if vec.shape[1] != self.dim:
+            raise ValueError(f"expected a {self.dim}-d vector, got {vec.shape[1]}")
+        with self._lock:
+            self._index_for(namespace).add_with_ids(vec, np.array([entry_id], dtype=np.int64))
+
+    def search(self, namespace: str, vector: np.ndarray, k: int = 5) -> list[tuple[int, float]]:
+        """Return up to k (entry_id, cosine_similarity) pairs, best first."""
+        with self._lock:
+            index = self._indexes.get(namespace)
+            if index is None or index.ntotal == 0:
+                return []
+            query = np.asarray(vector, dtype=np.float32).reshape(1, -1)
+            scores, ids = index.search(query, min(k, index.ntotal))
+        return [(int(i), float(s)) for i, s in zip(ids[0], scores[0]) if i != -1]
+
+    def remove(self, namespace: str, entry_id: int) -> None:
+        with self._lock:
+            index = self._indexes.get(namespace)
+            if index is not None:
+                index.remove_ids(np.array([entry_id], dtype=np.int64))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._indexes.clear()
+
+    @property
+    def size(self) -> int:
+        with self._lock:
+            return sum(index.ntotal for index in self._indexes.values())
+
+    @property
+    def namespaces(self) -> int:
+        with self._lock:
+            return len(self._indexes)

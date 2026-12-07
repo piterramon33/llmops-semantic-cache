@@ -1,0 +1,152 @@
+"""Redis persistence: cached entries (source of truth for the FAISS index) and metrics.
+
+Key layout (prefix defaults to "semcache"):
+    {p}:entry:{id}   hash   namespace, prompt, response, embedding (float32 bytes), token usage, cost
+    {p}:next_id      int    entry id sequence
+    {p}:metrics      hash   counters for the dashboard
+    {p}:events       list   most recent request events (JSON), newest first
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass
+from typing import AsyncIterator
+
+import numpy as np
+from redis.asyncio import Redis
+
+COUNTERS = ("requests", "hits", "misses", "bypassed", "not_stored")
+AMOUNTS = (
+    "saved_usd",
+    "llm_spend_usd",
+    "embedding_spend_usd",
+    "tokens_saved",
+    "hit_latency_ms_total",
+    "miss_latency_ms_total",
+)
+
+
+@dataclass
+class CacheEntry:
+    id: int
+    namespace: str
+    prompt: str
+    response: str
+    model: str
+    input_tokens: int
+    output_tokens: int
+    cost_usd: float
+    created_at: float
+    embedding: np.ndarray | None = None
+
+
+def _s(value: bytes | str | None) -> str:
+    if value is None:
+        return ""
+    return value.decode() if isinstance(value, bytes) else value
+
+
+class RedisStore:
+    def __init__(self, redis: Redis, prefix: str = "semcache", ttl_seconds: int = 0, max_events: int = 200) -> None:
+        self.redis = redis
+        self.prefix = prefix
+        self.ttl_seconds = ttl_seconds
+        self.max_events = max_events
+
+    def _key(self, *parts: object) -> str:
+        return ":".join([self.prefix, *map(str, parts)])
+
+    # --- entries ------------------------------------------------------------
+    async def next_id(self) -> int:
+        return int(await self.redis.incr(self._key("next_id")))
+
+    async def save_entry(self, entry: CacheEntry) -> None:
+        assert entry.embedding is not None
+        key = self._key("entry", entry.id)
+        mapping = {
+            "namespace": entry.namespace,
+            "prompt": entry.prompt,
+            "response": entry.response,
+            "model": entry.model,
+            "input_tokens": entry.input_tokens,
+            "output_tokens": entry.output_tokens,
+            "cost_usd": entry.cost_usd,
+            "created_at": entry.created_at,
+            "hits": 0,
+            "embedding": np.asarray(entry.embedding, dtype=np.float32).tobytes(),
+        }
+        async with self.redis.pipeline(transaction=True) as pipe:
+            pipe.hset(key, mapping=mapping)
+            if self.ttl_seconds > 0:
+                pipe.expire(key, self.ttl_seconds)
+            await pipe.execute()
+
+    async def get_entry(self, entry_id: int, with_embedding: bool = False) -> CacheEntry | None:
+        raw = await self.redis.hgetall(self._key("entry", entry_id))
+        if not raw:
+            return None
+        return self._decode(entry_id, raw, with_embedding)
+
+    async def record_entry_hit(self, entry_id: int) -> None:
+        await self.redis.hincrby(self._key("entry", entry_id), "hits", 1)
+
+    async def iter_entries(self) -> AsyncIterator[CacheEntry]:
+        """Yield every live entry with its embedding (used to rebuild FAISS at startup)."""
+        prefix = self._key("entry", "")
+        async for key in self.redis.scan_iter(match=prefix + "*", count=500):
+            entry_id = int(_s(key)[len(prefix):])
+            raw = await self.redis.hgetall(key)
+            if raw:
+                yield self._decode(entry_id, raw, with_embedding=True)
+
+    async def clear_entries(self) -> int:
+        deleted = 0
+        async for key in self.redis.scan_iter(match=self._key("entry", "*"), count=500):
+            deleted += await self.redis.delete(key)
+        return deleted
+
+    @staticmethod
+    def _decode(entry_id: int, raw: dict, with_embedding: bool) -> CacheEntry:
+        get = lambda name: raw.get(name.encode()) if name.encode() in raw else raw.get(name)  # noqa: E731
+        embedding = None
+        if with_embedding and get("embedding") is not None:
+            embedding = np.frombuffer(get("embedding"), dtype=np.float32).copy()
+        return CacheEntry(
+            id=entry_id,
+            namespace=_s(get("namespace")),
+            prompt=_s(get("prompt")),
+            response=_s(get("response")),
+            model=_s(get("model")),
+            input_tokens=int(_s(get("input_tokens")) or 0),
+            output_tokens=int(_s(get("output_tokens")) or 0),
+            cost_usd=float(_s(get("cost_usd")) or 0.0),
+            created_at=float(_s(get("created_at")) or 0.0),
+            embedding=embedding,
+        )
+
+    # --- metrics ------------------------------------------------------------
+    async def record_event(self, counters: dict[str, int], amounts: dict[str, float], event: dict) -> None:
+        key = self._key("metrics")
+        async with self.redis.pipeline(transaction=True) as pipe:
+            for name, value in counters.items():
+                pipe.hincrby(key, name, value)
+            for name, value in amounts.items():
+                if value:
+                    pipe.hincrbyfloat(key, name, value)
+            pipe.lpush(self._key("events"), json.dumps({"ts": time.time(), **event}))
+            pipe.ltrim(self._key("events"), 0, self.max_events - 1)
+            await pipe.execute()
+
+    async def metrics(self) -> dict[str, float]:
+        raw = await self.redis.hgetall(self._key("metrics"))
+        values = {_s(k): float(_s(v)) for k, v in raw.items()}
+        return {name: values.get(name, 0.0) for name in (*COUNTERS, *AMOUNTS)}
+
+    async def events(self, limit: int = 200) -> list[dict]:
+        raw = await self.redis.lrange(self._key("events"), 0, limit - 1)
+        return [json.loads(_s(item)) for item in raw]
+
+    async def reset_metrics(self) -> None:
+        await self.redis.delete(self._key("metrics"), self._key("events"))
