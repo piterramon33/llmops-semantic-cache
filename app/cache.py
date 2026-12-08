@@ -43,6 +43,7 @@ class CacheResult:
     saved_usd: float  # LLM cost avoided by serving from cache
     latency_ms: float
     entry_id: int | None
+    cache_error: str | None = None  # set when the cache was skipped because embeddings or Redis failed
 
 
 def cache_namespace(model: str, system: str | None, history: list[dict]) -> str:
@@ -110,21 +111,35 @@ class SemanticCache:
         threshold = self.threshold if threshold is None else threshold
         prompt = messages[-1]["content"]
         namespace = cache_namespace(self.llm.model, system, messages[:-1])
+        # The cache must never make the app less available than calling the model directly:
+        # if embeddings or Redis fail, log it, skip the cache and answer from the model.
+        cache_error: str | None = None
 
         # Step 01: embed the prompt before it reaches the model.
-        embedding = await self.embedder.embed(prompt)
-        embedding_cost = self.pricing.embedding_cost(embedding.tokens)
+        embedding = None
+        try:
+            embedding = await self.embedder.embed(prompt)
+        except Exception as exc:  # noqa: BLE001 - any provider/network error degrades to a direct call
+            cache_error = f"embedding failed: {type(exc).__name__}"
+            log.warning("semantic cache unavailable (%s); calling the model directly", exc)
+        embedding_cost = self.pricing.embedding_cost(embedding.tokens) if embedding else 0.0
 
         # Steps 02-03: search the cache; serve a hit above the threshold.
-        if not bypass_cache:
-            match = await self.lookup(namespace, embedding.vector, threshold)
+        looked_up = False
+        if embedding is not None and not bypass_cache:
+            try:
+                match = await self.lookup(namespace, embedding.vector, threshold)
+                looked_up = True
+            except Exception as exc:  # noqa: BLE001
+                match, cache_error = None, f"cache lookup failed: {type(exc).__name__}"
+                log.warning("cache lookup failed (%s); calling the model directly", exc)
             if match is not None:
                 entry, score = match
                 saved = entry.cost_usd
                 latency = (time.perf_counter() - started) * 1000
-                await self.store.record_entry_hit(entry.id)
-                await self.store.record_event(
-                    counters={"requests": 1, "hits": 1},
+                await self._safely(self.store.record_entry_hit(entry.id))
+                await self._record(
+                    counters={"requests": 1, "lookups": 1, "hits": 1},
                     amounts={
                         "saved_usd": saved,
                         "embedding_spend_usd": embedding_cost,
@@ -141,43 +156,62 @@ class SemanticCache:
                 )
 
         # Step 04: miss -> call the model, then store embedding + response.
+        # Model errors are not the cache's to hide: they propagate to the caller as they would without it.
         result = await self.llm.complete(system, messages)
         llm_cost = self.pricing.llm_cost(result.input_tokens, result.output_tokens)
         entry_id = None
-        storable = result.stop_reason == "end_turn" and bool(result.text.strip())
+        storable = embedding is not None and result.stop_reason == "end_turn" and bool(result.text.strip())
         if storable:
-            entry_id = await self.store.next_id()
-            await self.store.save_entry(CacheEntry(
-                id=entry_id, namespace=namespace, prompt=prompt, response=result.text, model=result.model,
-                input_tokens=result.input_tokens, output_tokens=result.output_tokens, cost_usd=llm_cost,
-                created_at=time.time(), embedding=embedding.vector,
-            ))
-            self.index.add(namespace, entry_id, embedding.vector)
-        else:
+            try:
+                new_id = await self.store.next_id()
+                await self.store.save_entry(CacheEntry(
+                    id=new_id, namespace=namespace, prompt=prompt, response=result.text, model=result.model,
+                    input_tokens=result.input_tokens, output_tokens=result.output_tokens, cost_usd=llm_cost,
+                    created_at=time.time(), embedding=embedding.vector,
+                ))
+                self.index.add(namespace, new_id, embedding.vector)
+                entry_id = new_id
+            except Exception as exc:  # noqa: BLE001
+                cache_error = cache_error or f"cache store failed: {type(exc).__name__}"
+                log.warning("could not store the answer in the cache (%s)", exc)
+        elif embedding is not None:
             log.info("not caching response with stop_reason=%s", result.stop_reason)
 
         latency = (time.perf_counter() - started) * 1000
-        await self.store.record_event(
-            counters={"requests": 1, "misses": 1, "bypassed": int(bypass_cache), "not_stored": int(not storable)},
+        await self._record(
+            counters={"requests": 1, "lookups": int(looked_up), "misses": 1, "bypassed": int(bypass_cache),
+                      "not_stored": int(entry_id is None), "degraded": int(cache_error is not None)},
             amounts={"llm_spend_usd": llm_cost, "embedding_spend_usd": embedding_cost, "miss_latency_ms_total": latency},
             event={"hit": False, "similarity": None, "saved_usd": 0.0, "cost_usd": llm_cost + embedding_cost,
-                   "latency_ms": round(latency, 1), "prompt": prompt[:120]},
+                   "latency_ms": round(latency, 1), "prompt": prompt[:120], "cache_error": cache_error},
         )
         return CacheResult(
             response=result.text, cached=False, similarity=None, matched_prompt=None, model=result.model,
             stop_reason=result.stop_reason, input_tokens=result.input_tokens, output_tokens=result.output_tokens,
             cost_usd=llm_cost + embedding_cost, saved_usd=0.0, latency_ms=latency, entry_id=entry_id,
+            cache_error=cache_error,
         )
+
+    @staticmethod
+    async def _safely(awaitable) -> None:
+        """Run a best-effort cache write; a failure is logged, never raised to the caller."""
+        try:
+            await awaitable
+        except Exception as exc:  # noqa: BLE001
+            log.warning("cache bookkeeping failed (%s)", exc)
+
+    async def _record(self, counters: dict[str, int], amounts: dict[str, float], event: dict) -> None:
+        await self._safely(self.store.record_event(counters, amounts, event))
 
     async def summary(self) -> dict:
         """Step 05: numbers for the dashboard."""
         m = await self.store.metrics()
-        requests, hits, misses = m["requests"], m["hits"], m["misses"]
-        lookups = requests - m["bypassed"]
+        requests, hits, misses, lookups = m["requests"], m["hits"], m["misses"], m["lookups"]
         return {
             "requests": int(requests),
             "hits": int(hits),
             "misses": int(misses),
+            "degraded": int(m["degraded"]),
             "hit_rate": hits / lookups if lookups else 0.0,
             "saved_usd": m["saved_usd"],
             "llm_spend_usd": m["llm_spend_usd"],
