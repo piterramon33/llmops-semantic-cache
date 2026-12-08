@@ -35,6 +35,7 @@ A caching layer that sits in front of the Claude API and answers **semantically 
 - **Scoped matches.** A namespace is a hash of model + system prompt + all earlier turns. A prompt can only match prompts asked in exactly the same context. Similar wording under a different system prompt or a different conversation never hits.
 - **Only good answers are cached.** Responses are stored only when `stop_reason == "end_turn"`. Refusals and truncated (`max_tokens`) answers are not.
 - **Redis is the source of truth.** Entries carry their embedding bytes and a TTL (`CACHE_TTL_SECONDS`, default 7 days). FAISS is rebuilt from Redis on startup. A FAISS match whose Redis entry has expired counts as a miss and is removed from the index.
+- **Never less available than the model alone.** If the embedding call fails (outage, rate limit, no credits) or Redis is unreachable, the request goes straight to Claude. The response carries a `cache_error` explaining why, and the dashboard counts it as "answered without the cache". Errors from Claude itself still reach the caller unchanged.
 - **Honest savings.** On a miss the entry stores its real token usage and cost. A hit is credited with that cost as *saved*. The dashboard also shows *net* savings after subtracting what every embedding call cost.
 
 ## Quick start
