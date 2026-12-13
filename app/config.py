@@ -31,6 +31,17 @@ class Settings(BaseSettings):
     llm_input_price_per_mtok: float = 4.00
     llm_output_price_per_mtok: float = 20.00
 
+    # --- Hit verification (Claude Haiku) ----------------------------------
+    # Before serving a semantic hit, a small model checks that the cached answer really answers the
+    # new prompt (embeddings score "drawbacks of X" almost the same as "benefits of X"). Exact repeats
+    # skip the check. If the verifier fails, the model answers - a wrong cached answer is never served.
+    verify_hits: bool = True
+    verifier_model: str = "claude-haiku-5-5"
+    verifier_effort: str = Field(default="low", pattern="^(low|medium|high|xhigh|max)$")
+    # USD per 1M tokens for verifier_model. Defaults are Claude Haiku 5.5 list prices (prompts up to 100K tokens).
+    verifier_input_price_per_mtok: float = 0.10
+    verifier_output_price_per_mtok: float = 0.50
+
     # --- Cache behaviour --------------------------------------------------
     similarity_threshold: float = Field(default=0.92, ge=0.0, le=1.0)
     cache_ttl_seconds: int = 7 * 24 * 3600  # 0 disables expiry

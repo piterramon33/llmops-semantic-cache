@@ -8,6 +8,7 @@ from app.embeddings import HashingEmbedder
 from app.llm import LLMResult
 from app.store import RedisStore
 from app.vector_index import VectorIndex
+from app.verifier import Verdict
 
 
 class FakeLLM:
@@ -26,8 +27,27 @@ class FakeLLM:
                          input_tokens=1_000, output_tokens=500)
 
 
-PRICING = Pricing(llm_input_per_mtok=4.0, llm_output_per_mtok=20.0, embedding_per_mtok=0.0)
+class FakeVerifier:
+    """Stands in for the Haiku hit verifier: records calls and returns a fixed verdict (or raises)."""
+
+    model = "claude-haiku-5-5"
+
+    def __init__(self, same_answer: bool = True, error: Exception | None = None) -> None:
+        self.same_answer = same_answer
+        self.error = error
+        self.calls: list[tuple[str, str, str]] = []
+
+    async def verify(self, new_prompt, cached_prompt, cached_response):
+        self.calls.append((new_prompt, cached_prompt, cached_response))
+        if self.error is not None:
+            raise self.error
+        return Verdict(same_answer=self.same_answer, input_tokens=2_000, output_tokens=100)
+
+
+PRICING = Pricing(llm_input_per_mtok=4.0, llm_output_per_mtok=20.0, embedding_per_mtok=0.0,
+                  verify_input_per_mtok=0.10, verify_output_per_mtok=0.50)
 EXPECTED_MISS_COST = (1_000 * 4.0 + 500 * 20.0) / 1_000_000  # $0.014
+EXPECTED_VERIFY_COST = (2_000 * 0.10 + 100 * 0.50) / 1_000_000  # $0.00025
 
 
 @pytest.fixture
@@ -40,7 +60,7 @@ def llm():
     return FakeLLM()
 
 
-def make_cache(redis, llm, threshold=0.8, ttl=0) -> SemanticCache:
+def make_cache(redis, llm, threshold=0.8, ttl=0, verifier=None) -> SemanticCache:
     embedder = HashingEmbedder()
     return SemanticCache(
         embedder=embedder,
@@ -49,6 +69,7 @@ def make_cache(redis, llm, threshold=0.8, ttl=0) -> SemanticCache:
         llm=llm,
         pricing=PRICING,
         threshold=threshold,
+        verifier=verifier,
     )
 
 

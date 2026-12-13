@@ -11,9 +11,9 @@ A caching layer that sits in front of the Claude API and answers **semantically 
 ```
             ┌────────────────────────────── POST /v1/chat ───────────────────────────────┐
             │                                                                            │
- prompt ──► 01 embed (OpenAI) ──► 02 FAISS search ──► 03 similarity ≥ threshold? ──yes──► cached answer
-                                   (per namespace)            │
-                                                              no
+ prompt ──► 01 embed (OpenAI) ──► 02 FAISS search ──► 03 similarity ≥ threshold? ──yes──► 03b Haiku: same question? ──yes──► cached answer
+                                   (per namespace)            │                                       │
+                                                              no ◄────────────────────────────────── no
                                                               ▼
                                   04 call Claude ──► store embedding + answer (Redis + FAISS) ──► answer
                                                               │
@@ -26,17 +26,19 @@ A caching layer that sits in front of the Claude API and answers **semantically 
 |---|---|---|
 | 01 Embed | `app/embeddings.py` | Every prompt is embedded with `text-embedding-3-small` and L2-normalised, so inner product = cosine similarity. |
 | 02 Search | `app/vector_index.py` | Exact inner-product search (`IndexIDMap(IndexFlatIP)`) over earlier prompts in the same **namespace**. |
-| 03 Serve hit | `app/cache.py` | If the best neighbour scores at or above `SIMILARITY_THRESHOLD` (default `0.92`), its stored answer is returned and the model is not called. |
+| 03 Candidate hit | `app/cache.py` | If the best neighbour scores at or above `SIMILARITY_THRESHOLD` (default `0.92`), it becomes a candidate. |
+| 03b Verify hit | `app/verifier.py` | Claude Haiku 5.5 reads the new prompt, the cached prompt and the cached answer and returns a strict yes/no (structured output). Yes: the cached answer is served and the big model is not called. No: it's a miss. Exact repeats skip the check. |
 | 04 Miss | `app/llm.py`, `app/store.py` | Claude (`claude-opus-5-5`) answers; the embedding, answer and token usage go to Redis and FAISS. |
 | 05 Track | `app/store.py`, `app/static/dashboard.html` | Hits, misses, dollars saved, embedding overhead and latency are counted in Redis and shown at `/dashboard`. |
 
 ### Correctness rules
 
 - **Scoped matches.** A namespace is a hash of model + system prompt + all earlier turns. A prompt can only match prompts asked in exactly the same context. Similar wording under a different system prompt or a different conversation never hits.
+- **Similar is not the same.** Embeddings capture what a question is about, not what it asks. In a live test with `text-embedding-3-small`, *"What are the main **drawbacks** of semantic caching…"* scored **0.931** against *"…main **benefits**…"*, higher than a genuine rewording (0.929), so no threshold separates them. That's why every non-identical hit is checked by Haiku before it is served. If the check fails (error, refusal, unparsable verdict), the candidate is not served: the model answers.
 - **Only good answers are cached.** Responses are stored only when `stop_reason == "end_turn"`. Refusals and truncated (`max_tokens`) answers are not.
 - **Redis is the source of truth.** Entries carry their embedding bytes and a TTL (`CACHE_TTL_SECONDS`, default 7 days). FAISS is rebuilt from Redis on startup. A FAISS match whose Redis entry has expired counts as a miss and is removed from the index.
 - **Never less available than the model alone.** If the embedding call fails (outage, rate limit, no credits) or Redis is unreachable, the request goes straight to Claude. The response carries a `cache_error` explaining why, and the dashboard counts it as "answered without the cache". Errors from Claude itself still reach the caller unchanged.
-- **Honest savings.** On a miss the entry stores its real token usage and cost. A hit is credited with that cost as *saved*. The dashboard also shows *net* savings after subtracting what every embedding call cost.
+- **Honest savings.** On a miss the entry stores its real token usage and cost. A hit is credited with that cost as *saved*. The dashboard also shows *net* savings after subtracting what every embedding call and every hit check cost.
 
 ## Quick start
 
@@ -86,11 +88,14 @@ Example response:
   "similarity": 0.957,
   "matched_prompt": "What are the main benefits of semantic caching for LLM apps?",
   "model": "claude-opus-5-5",
-  "cost_usd": 0.0000002,
+  "cost_usd": 0.00005,
   "saved_usd": 0.0142,
-  "latency_ms": 212.4
+  "latency_ms": 812.4,
+  "verification": "passed"
 }
 ```
+
+`verification` is `"passed"` (Haiku confirmed the match), `"skipped_exact"` (same prompt text), `"rejected"` (Haiku said no, so Claude answered) or `null` (no candidate was checked).
 
 ## Configuration
 
@@ -103,6 +108,9 @@ All settings come from environment variables (see `.env.example`):
 | `CLAUDE_MODEL` / `CLAUDE_EFFORT` | `claude-opus-5-5` / `medium` | Effort is `low`…`max`. |
 | `LLM_INPUT_PRICE_PER_MTOK` / `LLM_OUTPUT_PRICE_PER_MTOK` | `4.00` / `20.00` | Used to price misses and savings. Update them if you change model or prices change. |
 | `EMBEDDING_MODEL` / `EMBEDDING_PRICE_PER_MTOK` | `text-embedding-3-small` / `0.02` | |
+| `VERIFY_HITS` | `true` | Check every non-identical hit with a small model before serving it. Turning it off brings back wrong answers to "opposite" questions. |
+| `VERIFIER_MODEL` / `VERIFIER_EFFORT` | `claude-haiku-5-5` / `low` | |
+| `VERIFIER_INPUT_PRICE_PER_MTOK` / `VERIFIER_OUTPUT_PRICE_PER_MTOK` | `0.10` / `0.50` | Claude Haiku 5.5 list prices for prompts up to 100K tokens. |
 | `REDIS_URL` | `redis://localhost:6379/0` | |
 
 Claude calls enable server-side **refusal fallbacks** (`fallbacks="default"`). If a safety classifier declines a request, it is retried on a fallback model inside the same call. Savings are still priced at the configured model's rates.
@@ -113,7 +121,7 @@ Claude calls enable server-side **refusal fallbacks** (`fallbacks="default"`). I
 pytest -q
 ```
 
-The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, metrics, the HTTP API, and the request shape sent to OpenAI and Anthropic.
+The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), falling back to the model when embeddings or Redis fail, and the request shape sent to OpenAI and Anthropic.
 
 ## Limits and next steps
 

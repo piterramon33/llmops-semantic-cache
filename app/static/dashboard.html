@@ -173,18 +173,25 @@ function drawLatency(events) {
       fill: e.hit ? "var(--series-1)" : "var(--series-2)" }));
     const target = el("rect", { x: pad.l + i * slot, y: pad.t, width: slot, height: base - pad.t, fill: "transparent" });
     target.addEventListener("mousemove", () => showTip(tip, panel, x + bw + 16, y + 40,
-      `<div>${time(e.ts)} · <b>${e.hit ? "cache hit" : e.cache_error ? "miss · cache unavailable" : "miss"}</b></div><div>Latency <b>${ms(e.latency_ms)}</b></div>` +
+      `<div>${time(e.ts)} · <b>${label(e).toLowerCase()}</b></div><div>Latency <b>${ms(e.latency_ms)}</b></div>` +
       (e.hit ? `<div>Similarity <b>${e.similarity.toFixed(3)}</b></div>` : "") + `<div>${esc(e.prompt)}</div>`));
     target.addEventListener("mouseleave", () => { tip.style.opacity = 0; });
     svg.append(target);
   });
 }
 
+// "verified" = a small model confirmed the cached answer fits; "match rejected" = it said no, so the model answered.
+function label(e) {
+  if (e.hit) return e.verification === "passed" ? "Hit · verified" : "Hit";
+  if (e.cache_error) return "Miss · cache unavailable";
+  return e.verification === "rejected" ? "Miss · match rejected" : "Miss";
+}
+
 function drawTable(events) {
   const rows = events.slice().reverse().slice(0, 25);
   $("rows").innerHTML = rows.length ? rows.map((e) => `<tr>
     <td>${time(e.ts)}</td>
-    <td><span class="badge" title="${e.cache_error ? esc(e.cache_error) : ""}"><i style="background:${e.hit ? "var(--series-1)" : "var(--series-2)"}"></i>${e.hit ? "Hit" : e.cache_error ? "Miss · cache unavailable" : "Miss"}</span></td>
+    <td><span class="badge" title="${e.cache_error ? esc(e.cache_error) : ""}"><i style="background:${e.hit ? "var(--series-1)" : "var(--series-2)"}"></i>${label(e)}</span></td>
     <td class="prompt" title="${esc(e.prompt)}">${esc(e.prompt)}</td>
     <td class="num">${e.similarity == null ? "–" : e.similarity.toFixed(3)}</td>
     <td class="num">${ms(e.latency_ms)}</td>
@@ -200,11 +207,12 @@ function render() {
   const ordered = events.slice().reverse(); // oldest first
   $("meta").textContent = `${s.model} · threshold ${s.threshold} · ${s.cache_entries} cached entries · updated ${new Date().toLocaleTimeString()}`;
   $("hit-rate").textContent = (s.hit_rate * 100).toFixed(1) + "%";
-  $("hit-sub").textContent = `${s.hits} hits / ${s.misses} misses`;
+  $("hit-sub").textContent = `${s.hits} hits / ${s.misses} misses` + (s.rejected ? ` · ${s.rejected} close matches rejected` : "");
   $("saved").textContent = usd(s.saved_usd);
   $("tokens-saved").textContent = `${s.tokens_saved.toLocaleString()} tokens not sent to the model`;
   $("net").textContent = usd(s.net_saved_usd);
-  $("emb-spend").textContent = `embeddings cost ${usd(s.embedding_spend_usd)}`;
+  $("emb-spend").textContent = `embeddings cost ${usd(s.embedding_spend_usd)}` +
+    (s.verify_spend_usd ? ` · hit checks ${usd(s.verify_spend_usd)}` : "");
   $("spend").textContent = usd(s.llm_spend_usd);
   $("requests").textContent = `${s.requests} requests total` + (s.degraded ? ` · ${s.degraded} answered without the cache` : "");
   $("lat-hit").textContent = s.hits ? ms(s.avg_hit_latency_ms) : "–";
