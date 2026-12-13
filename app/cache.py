@@ -12,6 +12,7 @@ from .embeddings import Embedder
 from .llm import LLMClient
 from .store import CacheEntry, RedisStore
 from .vector_index import VectorIndex
+from .verifier import HitVerifier
 
 log = logging.getLogger(__name__)
 
@@ -21,12 +22,17 @@ class Pricing:
     llm_input_per_mtok: float
     llm_output_per_mtok: float
     embedding_per_mtok: float
+    verify_input_per_mtok: float = 0.0
+    verify_output_per_mtok: float = 0.0
 
     def llm_cost(self, input_tokens: int, output_tokens: int) -> float:
         return (input_tokens * self.llm_input_per_mtok + output_tokens * self.llm_output_per_mtok) / 1_000_000
 
     def embedding_cost(self, tokens: int) -> float:
         return tokens * self.embedding_per_mtok / 1_000_000
+
+    def verify_cost(self, input_tokens: int, output_tokens: int) -> float:
+        return (input_tokens * self.verify_input_per_mtok + output_tokens * self.verify_output_per_mtok) / 1_000_000
 
 
 @dataclass
@@ -39,11 +45,14 @@ class CacheResult:
     stop_reason: str | None
     input_tokens: int
     output_tokens: int
-    cost_usd: float  # what this request cost (LLM + embedding)
+    cost_usd: float  # what this request cost (LLM + embedding + hit verification)
     saved_usd: float  # LLM cost avoided by serving from cache
     latency_ms: float
     entry_id: int | None
-    cache_error: str | None = None  # set when the cache was skipped because embeddings or Redis failed
+    cache_error: str | None = None  # set when the cache was skipped because embeddings, Redis or the verifier failed
+    # How a candidate hit was checked: "passed" (verifier said it answers the prompt), "skipped_exact"
+    # (same prompt text, nothing to check), "rejected" (verifier said no, so the model answered), or None.
+    verification: str | None = None
 
 
 def cache_namespace(model: str, system: str | None, history: list[dict]) -> str:
@@ -62,7 +71,9 @@ class SemanticCache:
         pricing: Pricing,
         threshold: float = 0.92,
         top_k: int = 5,
+        verifier: HitVerifier | None = None,
     ) -> None:
+        self.verifier = verifier
         self.embedder = embedder
         self.index = index
         self.store = store
@@ -124,8 +135,10 @@ class SemanticCache:
             log.warning("semantic cache unavailable (%s); calling the model directly", exc)
         embedding_cost = self.pricing.embedding_cost(embedding.tokens) if embedding else 0.0
 
-        # Steps 02-03: search the cache; serve a hit above the threshold.
+        # Steps 02-03: search the cache; serve a hit above the threshold once the verifier agrees.
         looked_up = False
+        verification: str | None = None
+        verify_cost = 0.0
         if embedding is not None and not bypass_cache:
             try:
                 match = await self.lookup(namespace, embedding.vector, threshold)
@@ -133,6 +146,9 @@ class SemanticCache:
             except Exception as exc:  # noqa: BLE001
                 match, cache_error = None, f"cache lookup failed: {type(exc).__name__}"
                 log.warning("cache lookup failed (%s); calling the model directly", exc)
+            if match is not None:
+                match, verification, verify_cost, verify_error = await self._verify(prompt, *match)
+                cache_error = cache_error or verify_error
             if match is not None:
                 entry, score = match
                 saved = entry.cost_usd
@@ -143,16 +159,19 @@ class SemanticCache:
                     amounts={
                         "saved_usd": saved,
                         "embedding_spend_usd": embedding_cost,
+                        "verify_spend_usd": verify_cost,
                         "tokens_saved": entry.input_tokens + entry.output_tokens,
                         "hit_latency_ms_total": latency,
                     },
                     event={"hit": True, "similarity": round(score, 4), "saved_usd": saved,
-                           "cost_usd": embedding_cost, "latency_ms": round(latency, 1), "prompt": prompt[:120]},
+                           "cost_usd": embedding_cost + verify_cost, "latency_ms": round(latency, 1),
+                           "prompt": prompt[:120], "verification": verification},
                 )
                 return CacheResult(
                     response=entry.response, cached=True, similarity=score, matched_prompt=entry.prompt,
                     model=entry.model, stop_reason="end_turn", input_tokens=0, output_tokens=0,
-                    cost_usd=embedding_cost, saved_usd=saved, latency_ms=latency, entry_id=entry.id,
+                    cost_usd=embedding_cost + verify_cost, saved_usd=saved, latency_ms=latency, entry_id=entry.id,
+                    verification=verification,
                 )
 
         # Step 04: miss -> call the model, then store embedding + response.
@@ -178,19 +197,44 @@ class SemanticCache:
             log.info("not caching response with stop_reason=%s", result.stop_reason)
 
         latency = (time.perf_counter() - started) * 1000
+        cost = llm_cost + embedding_cost + verify_cost
         await self._record(
             counters={"requests": 1, "lookups": int(looked_up), "misses": 1, "bypassed": int(bypass_cache),
-                      "not_stored": int(entry_id is None), "degraded": int(cache_error is not None)},
-            amounts={"llm_spend_usd": llm_cost, "embedding_spend_usd": embedding_cost, "miss_latency_ms_total": latency},
-            event={"hit": False, "similarity": None, "saved_usd": 0.0, "cost_usd": llm_cost + embedding_cost,
-                   "latency_ms": round(latency, 1), "prompt": prompt[:120], "cache_error": cache_error},
+                      "not_stored": int(entry_id is None), "degraded": int(cache_error is not None),
+                      "rejected": int(verification == "rejected")},
+            amounts={"llm_spend_usd": llm_cost, "embedding_spend_usd": embedding_cost,
+                     "verify_spend_usd": verify_cost, "miss_latency_ms_total": latency},
+            event={"hit": False, "similarity": None, "saved_usd": 0.0, "cost_usd": cost,
+                   "latency_ms": round(latency, 1), "prompt": prompt[:120], "cache_error": cache_error,
+                   "verification": verification},
         )
         return CacheResult(
             response=result.text, cached=False, similarity=None, matched_prompt=None, model=result.model,
             stop_reason=result.stop_reason, input_tokens=result.input_tokens, output_tokens=result.output_tokens,
-            cost_usd=llm_cost + embedding_cost, saved_usd=0.0, latency_ms=latency, entry_id=entry_id,
-            cache_error=cache_error,
+            cost_usd=cost, saved_usd=0.0, latency_ms=latency, entry_id=entry_id,
+            cache_error=cache_error, verification=verification,
         )
+
+    async def _verify(self, prompt: str, entry: CacheEntry, score: float):
+        """Step 03b: ask the verifier whether the cached answer really answers this prompt.
+
+        Returns (match or None, verification label, verifier cost, error). A verifier that fails
+        never serves the candidate: the model answers instead, so a wrong answer is never returned.
+        """
+        if self.verifier is None:
+            return (entry, score), None, 0.0, None
+        if entry.prompt.strip() == prompt.strip():
+            return (entry, score), "skipped_exact", 0.0, None
+        try:
+            verdict = await self.verifier.verify(prompt, entry.prompt, entry.response)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("hit verification failed (%s); calling the model directly", exc)
+            return None, None, 0.0, f"hit verification failed: {type(exc).__name__}"
+        cost = self.pricing.verify_cost(verdict.input_tokens, verdict.output_tokens)
+        if verdict.same_answer:
+            return (entry, score), "passed", cost, None
+        log.info("verifier rejected a %.3f match (entry %d); calling the model", score, entry.id)
+        return None, "rejected", cost, None
 
     @staticmethod
     async def _safely(awaitable) -> None:
@@ -212,11 +256,13 @@ class SemanticCache:
             "hits": int(hits),
             "misses": int(misses),
             "degraded": int(m["degraded"]),
+            "rejected": int(m["rejected"]),
             "hit_rate": hits / lookups if lookups else 0.0,
             "saved_usd": m["saved_usd"],
             "llm_spend_usd": m["llm_spend_usd"],
             "embedding_spend_usd": m["embedding_spend_usd"],
-            "net_saved_usd": m["saved_usd"] - m["embedding_spend_usd"],
+            "verify_spend_usd": m["verify_spend_usd"],
+            "net_saved_usd": m["saved_usd"] - m["embedding_spend_usd"] - m["verify_spend_usd"],
             "tokens_saved": int(m["tokens_saved"]),
             "avg_hit_latency_ms": m["hit_latency_ms_total"] / hits if hits else 0.0,
             "avg_miss_latency_ms": m["miss_latency_ms_total"] / misses if misses else 0.0,

@@ -51,6 +51,7 @@ def build_cache(settings: Settings) -> SemanticCache:
     from .llm import ClaudeClient
     from .store import RedisStore
     from .vector_index import VectorIndex
+    from .verifier import ClaudeVerifier
 
     if settings.embedder == "hashing":
         embedder = HashingEmbedder()
@@ -64,8 +65,15 @@ def build_cache(settings: Settings) -> SemanticCache:
         index=VectorIndex(embedder.dim, settings.faiss_threads),
         store=store,
         llm=ClaudeClient(settings.claude_model, settings.claude_effort, settings.claude_max_tokens),
-        pricing=Pricing(settings.llm_input_price_per_mtok, settings.llm_output_price_per_mtok, embedder.price_per_mtok),
+        pricing=Pricing(
+            settings.llm_input_price_per_mtok,
+            settings.llm_output_price_per_mtok,
+            embedder.price_per_mtok,
+            settings.verifier_input_price_per_mtok,
+            settings.verifier_output_price_per_mtok,
+        ),
         threshold=settings.similarity_threshold,
+        verifier=ClaudeVerifier(settings.verifier_model, settings.verifier_effort) if settings.verify_hits else None,
     )
 
 
