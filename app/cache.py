@@ -1,4 +1,4 @@
-"""The semantic cache: embed -> search -> serve a hit, or call the model and store the answer."""
+"""The semantic cache: exact repeat? -> embed -> search -> verify -> serve a hit, or call the model and store."""
 
 from __future__ import annotations
 
@@ -126,6 +126,18 @@ class SemanticCache:
         # if embeddings or Redis fail, log it, skip the cache and answer from the model.
         cache_error: str | None = None
 
+        # Step 00: an exact repeat (same prompt text in the same namespace) needs no embedding and no
+        # check, so serve it straight from Redis. This also keeps repeats working when OpenAI is down.
+        if not bypass_cache:
+            try:
+                exact = await self.store.get_exact(namespace, prompt)
+            except Exception as exc:  # noqa: BLE001 - fall through to the semantic path
+                exact = None
+                log.warning("exact-match lookup failed (%s); trying the semantic path", exc)
+            if exact is not None:
+                return await self._serve_hit(exact, 1.0, prompt, started, embedding_cost=0.0, verify_cost=0.0,
+                                             verification="skipped_exact")
+
         # Step 01: embed the prompt before it reaches the model.
         embedding = None
         try:
@@ -151,28 +163,7 @@ class SemanticCache:
                 cache_error = cache_error or verify_error
             if match is not None:
                 entry, score = match
-                saved = entry.cost_usd
-                latency = (time.perf_counter() - started) * 1000
-                await self._safely(self.store.record_entry_hit(entry.id))
-                await self._record(
-                    counters={"requests": 1, "lookups": 1, "hits": 1},
-                    amounts={
-                        "saved_usd": saved,
-                        "embedding_spend_usd": embedding_cost,
-                        "verify_spend_usd": verify_cost,
-                        "tokens_saved": entry.input_tokens + entry.output_tokens,
-                        "hit_latency_ms_total": latency,
-                    },
-                    event={"hit": True, "similarity": round(score, 4), "saved_usd": saved,
-                           "cost_usd": embedding_cost + verify_cost, "latency_ms": round(latency, 1),
-                           "prompt": prompt[:120], "verification": verification},
-                )
-                return CacheResult(
-                    response=entry.response, cached=True, similarity=score, matched_prompt=entry.prompt,
-                    model=entry.model, stop_reason="end_turn", input_tokens=0, output_tokens=0,
-                    cost_usd=embedding_cost + verify_cost, saved_usd=saved, latency_ms=latency, entry_id=entry.id,
-                    verification=verification,
-                )
+                return await self._serve_hit(entry, score, prompt, started, embedding_cost, verify_cost, verification)
 
         # Step 04: miss -> call the model, then store embedding + response.
         # Model errors are not the cache's to hide: they propagate to the caller as they would without it.
@@ -213,6 +204,32 @@ class SemanticCache:
             stop_reason=result.stop_reason, input_tokens=result.input_tokens, output_tokens=result.output_tokens,
             cost_usd=cost, saved_usd=0.0, latency_ms=latency, entry_id=entry_id,
             cache_error=cache_error, verification=verification,
+        )
+
+    async def _serve_hit(self, entry: CacheEntry, score: float, prompt: str, started: float,
+                         embedding_cost: float, verify_cost: float, verification: str | None) -> CacheResult:
+        """Step 03: return the cached answer and record the hit."""
+        saved = entry.cost_usd
+        latency = (time.perf_counter() - started) * 1000
+        await self._safely(self.store.record_entry_hit(entry.id))
+        await self._record(
+            counters={"requests": 1, "lookups": 1, "hits": 1},
+            amounts={
+                "saved_usd": saved,
+                "embedding_spend_usd": embedding_cost,
+                "verify_spend_usd": verify_cost,
+                "tokens_saved": entry.input_tokens + entry.output_tokens,
+                "hit_latency_ms_total": latency,
+            },
+            event={"hit": True, "similarity": round(score, 4), "saved_usd": saved,
+                   "cost_usd": embedding_cost + verify_cost, "latency_ms": round(latency, 1),
+                   "prompt": prompt[:120], "verification": verification},
+        )
+        return CacheResult(
+            response=entry.response, cached=True, similarity=score, matched_prompt=entry.prompt,
+            model=entry.model, stop_reason="end_turn", input_tokens=0, output_tokens=0,
+            cost_usd=embedding_cost + verify_cost, saved_usd=saved, latency_ms=latency, entry_id=entry.id,
+            verification=verification,
         )
 
     async def _verify(self, prompt: str, entry: CacheEntry, score: float):

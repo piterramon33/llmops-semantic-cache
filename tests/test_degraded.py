@@ -44,7 +44,8 @@ async def test_hit_rate_counts_only_real_lookups(cache, monkeypatch):
     await cache.complete(Q)  # hit
     original = cache.embedder.embed
     monkeypatch.setattr(cache.embedder, "embed", _raise)
-    await cache.complete(Q)  # degraded: answered by the model, no lookup
+    # degraded: answered by the model, no lookup (a reworded prompt, since an exact repeat needs no embedding)
+    await cache.complete([{"role": "user", "content": "tell me the capital of France please"}])
     monkeypatch.setattr(cache.embedder, "embed", original)
     s = await cache.summary()
     assert (s["requests"], s["hits"], s["degraded"]) == (3, 1, 1)

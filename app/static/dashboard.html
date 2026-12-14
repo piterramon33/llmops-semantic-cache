@@ -182,7 +182,7 @@ function drawLatency(events) {
 
 // "verified" = a small model confirmed the cached answer fits; "match rejected" = it said no, so the model answered.
 function label(e) {
-  if (e.hit) return e.verification === "passed" ? "Hit · verified" : "Hit";
+  if (e.hit) return e.verification === "passed" ? "Hit · verified" : e.verification === "skipped_exact" ? "Hit · exact repeat" : "Hit";
   if (e.cache_error) return "Miss · cache unavailable";
   return e.verification === "rejected" ? "Miss · match rejected" : "Miss";
 }

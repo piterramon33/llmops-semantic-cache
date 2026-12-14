@@ -11,7 +11,10 @@ A caching layer that sits in front of the Claude API and answers **semantically 
 ```
             ┌────────────────────────────── POST /v1/chat ───────────────────────────────┐
             │                                                                            │
- prompt ──► 01 embed (OpenAI) ──► 02 FAISS search ──► 03 similarity ≥ threshold? ──yes──► 03b Haiku: same question? ──yes──► cached answer
+ prompt ──► 00 exact repeat? ──yes──► cached answer
+              │ no
+              ▼
+            01 embed (OpenAI) ──► 02 FAISS search ──► 03 similarity ≥ threshold? ──yes──► 03b Haiku: same question? ──yes──► cached answer
                                    (per namespace)            │                                       │
                                                               no ◄────────────────────────────────── no
                                                               ▼
@@ -24,6 +27,7 @@ A caching layer that sits in front of the Claude API and answers **semantically 
 
 | Step | Where | What happens |
 |---|---|---|
+| 00 Exact repeat | `app/store.py` | The same prompt text (surrounding whitespace ignored) in the same namespace is looked up by hash in Redis and served at once: no embedding, no check. Repeats keep working even when OpenAI is down. |
 | 01 Embed | `app/embeddings.py` | Every prompt is embedded with `text-embedding-3-small` and L2-normalised, so inner product = cosine similarity. |
 | 02 Search | `app/vector_index.py` | Exact inner-product search (`IndexIDMap(IndexFlatIP)`) over earlier prompts in the same **namespace**. |
 | 03 Candidate hit | `app/cache.py` | If the best neighbour scores at or above `SIMILARITY_THRESHOLD` (default `0.92`), it becomes a candidate. |
@@ -121,7 +125,7 @@ Claude calls enable server-side **refusal fallbacks** (`fallbacks="default"`). I
 pytest -q
 ```
 
-The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), falling back to the model when embeddings or Redis fail, and the request shape sent to OpenAI and Anthropic.
+The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), the exact-repeat shortcut (no embedding call, works while OpenAI is down, namespace-scoped, TTL, cleared with the cache), falling back to the model when embeddings or Redis fail, and the request shape sent to OpenAI and Anthropic.
 
 ## Limits and next steps
 

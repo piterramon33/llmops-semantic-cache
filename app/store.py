@@ -2,6 +2,8 @@
 
 Key layout (prefix defaults to "semcache"):
     {p}:entry:{id}   hash   namespace, prompt, response, embedding (float32 bytes), token usage, cost
+    {p}:exact:{namespace}:{sha256(prompt)}
+                     string entry id, same TTL as the entry: serves exact repeats without an embedding
     {p}:next_id      int    entry id sequence
     {p}:metrics      hash   counters for the dashboard
     {p}:events       list   most recent request events (JSON), newest first
@@ -9,6 +11,7 @@ Key layout (prefix defaults to "semcache"):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 from dataclasses import dataclass
@@ -80,9 +83,25 @@ class RedisStore:
         }
         async with self.redis.pipeline(transaction=True) as pipe:
             pipe.hset(key, mapping=mapping)
+            pipe.set(self._exact_key(entry.namespace, entry.prompt), entry.id)
             if self.ttl_seconds > 0:
                 pipe.expire(key, self.ttl_seconds)
+                pipe.expire(self._exact_key(entry.namespace, entry.prompt), self.ttl_seconds)
             await pipe.execute()
+
+    def _exact_key(self, namespace: str, prompt: str) -> str:
+        digest = hashlib.sha256(prompt.strip().encode()).hexdigest()[:32]
+        return self._key("exact", namespace, digest)
+
+    async def get_exact(self, namespace: str, prompt: str) -> CacheEntry | None:
+        """The entry stored for exactly this prompt (surrounding whitespace ignored) in this namespace."""
+        raw_id = await self.redis.get(self._exact_key(namespace, prompt))
+        if raw_id is None:
+            return None
+        entry = await self.get_entry(int(_s(raw_id)))
+        if entry is None or entry.namespace != namespace or entry.prompt.strip() != prompt.strip():
+            return None  # expired, or (vanishingly unlikely) a hash collision
+        return entry
 
     async def get_entry(self, entry_id: int, with_embedding: bool = False) -> CacheEntry | None:
         raw = await self.redis.hgetall(self._key("entry", entry_id))
@@ -106,6 +125,8 @@ class RedisStore:
         deleted = 0
         async for key in self.redis.scan_iter(match=self._key("entry", "*"), count=500):
             deleted += await self.redis.delete(key)
+        async for key in self.redis.scan_iter(match=self._key("exact", "*"), count=500):
+            await self.redis.delete(key)
         return deleted
 
     @staticmethod
