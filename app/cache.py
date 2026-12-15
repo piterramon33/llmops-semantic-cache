@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -53,6 +54,8 @@ class CacheResult:
     # How a candidate hit was checked: "passed" (verifier said it answers the prompt), "skipped_exact"
     # (same prompt text, nothing to check), "rejected" (verifier said no, so the model answered), or None.
     verification: str | None = None
+    # True when an identical request was already in flight and this one reused its answer.
+    coalesced: bool = False
 
 
 def cache_namespace(model: str, system: str | None, history: list[dict]) -> str:
@@ -74,6 +77,7 @@ class SemanticCache:
         verifier: HitVerifier | None = None,
     ) -> None:
         self.verifier = verifier
+        self._inflight: dict[tuple[str, str], asyncio.Future] = {}
         self.embedder = embedder
         self.index = index
         self.store = store
@@ -115,9 +119,87 @@ class SemanticCache:
         threshold: float | None = None,
         bypass_cache: bool = False,
     ) -> CacheResult:
+        """Answer a request, merging identical requests that arrive while one is still in flight.
+
+        Without this, N copies of a new prompt arriving together would each miss and each call the
+        model. Now the first one (the leader) does the work and the others wait for its answer. The
+        map is per process, like the FAISS index, which is why the service runs a single worker.
+        """
         if not messages or messages[-1].get("role") != "user":
             raise ValueError("messages must end with a user turn")
+        if bypass_cache:
+            return await self._complete(messages, system, threshold, bypass_cache)
 
+        # The threshold is part of the key: a stricter request must not get an answer from a looser match.
+        key = (
+            cache_namespace(self.llm.model, system, messages[:-1]),
+            messages[-1]["content"].strip(),
+            self.threshold if threshold is None else threshold,
+        )
+        leader = self._inflight.get(key)
+        if leader is not None:
+            started = time.perf_counter()
+            await asyncio.wait({leader})  # never raises the leader's error into this request
+            shared = None if leader.cancelled() or leader.exception() else leader.result()
+            if shared is not None and shared.stop_reason == "end_turn":
+                return await self._serve_shared(shared, messages[-1]["content"], started)
+            # The leader failed or got an answer that isn't shareable (refusal, truncated): try ourselves.
+            return await self._complete(messages, system, threshold, bypass_cache)
+
+        future: asyncio.Future = asyncio.get_running_loop().create_future()
+        self._inflight[key] = future
+        try:
+            result = await self._complete(messages, system, threshold, bypass_cache)
+        except asyncio.CancelledError:
+            future.cancel()
+            raise
+        except Exception as exc:
+            future.set_exception(exc)
+            future.exception()  # mark it retrieved, so asyncio doesn't warn when nobody was waiting
+            raise
+        else:
+            future.set_result(result)
+            return result
+        finally:
+            if self._inflight.get(key) is future:
+                del self._inflight[key]
+
+    async def _serve_shared(self, shared: CacheResult, prompt: str, started: float) -> CacheResult:
+        """Return the answer an identical in-flight request just got, and count it as a hit.
+
+        Its wait is about as long as the leader's, so it is kept out of hit latency, which would
+        otherwise look like a miss whenever a burst of duplicates arrives.
+        """
+        if shared.cached:
+            # The leader was itself a hit: pass on how it matched; its token counts aren't known here.
+            saved, tokens = shared.saved_usd, 0
+            similarity, matched, verification = shared.similarity, shared.matched_prompt, shared.verification
+        else:
+            saved = self.pricing.llm_cost(shared.input_tokens, shared.output_tokens)
+            tokens = shared.input_tokens + shared.output_tokens
+            similarity, matched, verification = 1.0, prompt, "skipped_exact"
+        latency = (time.perf_counter() - started) * 1000
+        await self._record(
+            counters={"requests": 1, "lookups": 1, "hits": 1, "coalesced": 1},
+            amounts={"saved_usd": saved, "tokens_saved": tokens},
+            event={"hit": True, "similarity": similarity, "saved_usd": saved, "cost_usd": 0.0,
+                   "latency_ms": round(latency, 1), "prompt": prompt[:120], "verification": verification,
+                   "coalesced": True},
+        )
+        return CacheResult(
+            response=shared.response, cached=True, similarity=similarity, matched_prompt=matched,
+            model=shared.model, stop_reason="end_turn", input_tokens=0, output_tokens=0, cost_usd=0.0,
+            saved_usd=saved, latency_ms=latency, entry_id=shared.entry_id, verification=verification,
+            coalesced=True,
+        )
+
+    async def _complete(
+        self,
+        messages: list[dict],
+        system: str | None,
+        threshold: float | None,
+        bypass_cache: bool,
+    ) -> CacheResult:
         started = time.perf_counter()
         threshold = self.threshold if threshold is None else threshold
         prompt = messages[-1]["content"]
@@ -274,6 +356,7 @@ class SemanticCache:
             "misses": int(misses),
             "degraded": int(m["degraded"]),
             "rejected": int(m["rejected"]),
+            "coalesced": int(m["coalesced"]),
             "hit_rate": hits / lookups if lookups else 0.0,
             "saved_usd": m["saved_usd"],
             "llm_spend_usd": m["llm_spend_usd"],
@@ -281,7 +364,8 @@ class SemanticCache:
             "verify_spend_usd": m["verify_spend_usd"],
             "net_saved_usd": m["saved_usd"] - m["embedding_spend_usd"] - m["verify_spend_usd"],
             "tokens_saved": int(m["tokens_saved"]),
-            "avg_hit_latency_ms": m["hit_latency_ms_total"] / hits if hits else 0.0,
+            # Shared in-flight hits record no latency (see _serve_shared), so leave them out of the count.
+            "avg_hit_latency_ms": m["hit_latency_ms_total"] / served if (served := hits - m["coalesced"]) else 0.0,
             "avg_miss_latency_ms": m["miss_latency_ms_total"] / misses if misses else 0.0,
             "not_stored": int(m["not_stored"]),
             "cache_entries": self.index.size,

@@ -20,7 +20,7 @@ from typing import AsyncIterator
 import numpy as np
 from redis.asyncio import Redis
 
-COUNTERS = ("requests", "lookups", "hits", "misses", "bypassed", "not_stored", "degraded", "rejected")
+COUNTERS = ("requests", "lookups", "hits", "misses", "bypassed", "not_stored", "degraded", "rejected", "coalesced")
 AMOUNTS = (
     "saved_usd",
     "llm_spend_usd",

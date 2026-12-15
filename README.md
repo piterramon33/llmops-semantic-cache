@@ -11,7 +11,10 @@ A caching layer that sits in front of the Claude API and answers **semantically 
 ```
             ┌────────────────────────────── POST /v1/chat ───────────────────────────────┐
             │                                                                            │
- prompt ──► 00 exact repeat? ──yes──► cached answer
+ prompt ──► 0 same prompt in flight? ──yes──► wait, share its answer
+              │ no
+              ▼
+            00 exact repeat? ──yes──► cached answer
               │ no
               ▼
             01 embed (OpenAI) ──► 02 FAISS search ──► 03 similarity ≥ threshold? ──yes──► 03b Haiku: same question? ──yes──► cached answer
@@ -27,6 +30,7 @@ A caching layer that sits in front of the Claude API and answers **semantically 
 
 | Step | Where | What happens |
 |---|---|---|
+| 0 In flight | `app/cache.py` | If an identical request (same prompt text in the same namespace) is still being answered, this one waits for that answer instead of starting its own. Five copies of a new prompt arriving together cost one model call. If the first request fails or gets an answer that can't be cached, the others go on by themselves. |
 | 00 Exact repeat | `app/store.py` | The same prompt text (surrounding whitespace ignored) in the same namespace is looked up by hash in Redis and served at once: no embedding, no check. Repeats keep working even when OpenAI is down. |
 | 01 Embed | `app/embeddings.py` | Every prompt is embedded with `text-embedding-3-small` and L2-normalised, so inner product = cosine similarity. |
 | 02 Search | `app/vector_index.py` | Exact inner-product search (`IndexIDMap(IndexFlatIP)`) over earlier prompts in the same **namespace**. |
@@ -95,7 +99,8 @@ Example response:
   "cost_usd": 0.00005,
   "saved_usd": 0.0142,
   "latency_ms": 812.4,
-  "verification": "passed"
+  "verification": "passed",
+  "coalesced": false
 }
 ```
 
@@ -125,13 +130,12 @@ Claude calls enable server-side **refusal fallbacks** (`fallbacks="default"`). I
 pytest -q
 ```
 
-The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), the exact-repeat shortcut (no embedding call, works while OpenAI is down, namespace-scoped, TTL, cleared with the cache), falling back to the model when embeddings or Redis fail, and the request shape sent to OpenAI and Anthropic.
+The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), the exact-repeat shortcut (no embedding call, works while OpenAI is down, namespace-scoped, TTL, cleared with the cache), merging concurrent duplicates (one model call for five copies, different prompts kept apart, the leader failing, being cancelled or getting an uncacheable answer), falling back to the model when embeddings or Redis fail, and the request shape sent to OpenAI and Anthropic.
 
 ## Limits and next steps
 
-- **One process per cache.** The FAISS index lives in memory, so run a single uvicorn worker (as the Dockerfile does) or one cache service per replica. For a shared index, move vectors to Redis Stack / RediSearch vector search.
+- **One process per cache.** The FAISS index and the map of in-flight requests live in memory, so run a single uvicorn worker (as the Dockerfile does) or one cache service per replica. For a shared index, move vectors to Redis Stack / RediSearch vector search.
 - **Exact search.** `IndexFlatIP` is exact and fine up to roughly a few hundred thousand entries per namespace. Beyond that, switch to `IndexHNSWFlat` or IVF.
-- **Concurrent duplicate misses** of the same new prompt each call the model; single-flight de-duplication would fix that.
 - **Not every prompt should be cached.** Leave personalised or time-sensitive requests out with `bypass_cache: true`.
 
 ## License
