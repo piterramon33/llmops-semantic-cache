@@ -1,8 +1,10 @@
 """Record docs/dashboard.gif: the dashboard filling up under simulated traffic.
 
-Runs fully offline: fakeredis instead of Redis, the hashing embedder instead of OpenAI, and a
-stub model with realistic latency and token counts instead of Claude. Prices are the configured
-Claude Opus 5.5 rates, so the dollar figures are what that traffic would have cost.
+Runs fully offline: fakeredis instead of Redis, the hashing embedder instead of OpenAI, and stubs
+with realistic latency and token counts instead of Claude and the Haiku hit check. Prices are the
+configured Claude Opus 5.5 and Haiku 5.5 rates, so the dollar figures are what that traffic would
+have cost. The traffic includes the cases the dashboard labels: exact repeats, verified rewordings,
+a close match the check rejects (benefits vs drawbacks) and a burst of identical requests.
 
     pip install -r requirements-dev.txt playwright pillow
     python scripts/record_dashboard_gif.py              # uses your installed Chrome
@@ -16,8 +18,10 @@ import asyncio
 import io
 import random
 import sys
+import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +39,7 @@ from app.llm import LLMResult  # noqa: E402
 from app.main import create_app  # noqa: E402
 from app.store import RedisStore  # noqa: E402
 from app.vector_index import VectorIndex  # noqa: E402
+from app.verifier import Verdict  # noqa: E402
 
 PORT = 8766
 BASE = f"http://127.0.0.1:{PORT}"
@@ -44,6 +49,35 @@ TOPICS = [
     "export my invoices as CSV", "change the email on my account",
 ]
 TEMPLATES = ["How do I {}?", "how do i {}", "How can I {}?", "Tell me about the {}", "tell me about the {} please"]
+# Scripted moments, by request number: a reworded question the check accepts, one it rejects
+# (the hashing embedder scores benefits vs drawbacks at 0.90, above the threshold, much as real
+# embeddings scored 0.931), and four identical new questions sent at the same moment.
+SCRIPTED = {
+    13: "What are the benefits of the pro plan?",
+    17: "what are the benefits of the pro plan please",
+    21: "What are the drawbacks of the pro plan?",
+    27: ("burst", "How do I rotate my API key?", 4),
+}
+FILLER = {"how", "do", "i", "can", "tell", "me", "about", "the", "please", "what", "are", "of", "a"}
+
+
+def content_words(text: str) -> set[str]:
+    return set(re.findall(r"[a-z]+", text.lower())) - FILLER
+
+
+class StubVerifier:
+    """Stands in for the Haiku check: says yes only when both questions ask about the same things.
+
+    Rewordings from TEMPLATES pass; benefits vs drawbacks, or two different topics that the
+    embedder happens to score as close, are rejected.
+    """
+
+    model = "claude-haiku-5-5"
+
+    async def verify(self, new_prompt, cached_prompt, cached_response):
+        await asyncio.sleep(random.uniform(0.3, 0.6))
+        same = content_words(new_prompt) == content_words(cached_prompt)
+        return Verdict(same_answer=same, input_tokens=random.randint(350, 900), output_tokens=random.randint(25, 60))
 
 
 class StubModel:
@@ -62,7 +96,8 @@ def start_server() -> uvicorn.Server:
     cache = SemanticCache(
         embedder=embedder, index=VectorIndex(embedder.dim),
         store=RedisStore(fakeredis.FakeAsyncRedis(), "demo"), llm=StubModel(),
-        pricing=Pricing(4.0, 20.0, 0.0), threshold=0.75,
+        pricing=Pricing(4.0, 20.0, 0.0, verify_input_per_mtok=0.10, verify_output_per_mtok=0.50),
+        threshold=0.75, verifier=StubVerifier(),
     )
     server = uvicorn.Server(uvicorn.Config(create_app(cache), host="127.0.0.1", port=PORT, log_level="warning"))
     threading.Thread(target=server.run, daemon=True).start()
@@ -75,13 +110,28 @@ def start_server() -> uvicorn.Server:
     raise RuntimeError("demo server did not start")
 
 
-def prompts(n: int, seed: int = 11) -> list[str]:
+def prompts(n: int, seed: int = 11) -> list:
     rng = random.Random(seed)
     out = []
     for i in range(n):
         pool = TOPICS[: min(len(TOPICS), 2 + i // 4)]  # new topics keep arriving, so misses keep happening
-        out.append(rng.choice(TEMPLATES).format(rng.choice(pool)))
+        out.append(SCRIPTED.get(i) or rng.choice(TEMPLATES).format(rng.choice(pool)))
     return out
+
+
+def send(client: httpx.Client, item) -> None:
+    if isinstance(item, tuple):  # a burst: identical requests released together, as separate connections
+        _, prompt, copies = item
+        barrier = threading.Barrier(copies)
+
+        def one(_):
+            barrier.wait()
+            httpx.post(f"{BASE}/v1/chat", json={"prompt": prompt}, timeout=30)
+
+        with ThreadPoolExecutor(copies) as pool:
+            list(pool.map(one, range(copies)))
+    else:
+        client.post("/v1/chat", json={"prompt": item})
 
 
 def main() -> None:
@@ -108,21 +158,25 @@ def main() -> None:
             frames.append((Image.open(io.BytesIO(png)).convert("RGB"), ms))
 
         snap(1200)
-        for prompt in prompts(args.requests):
-            client.post("/v1/chat", json={"prompt": prompt})
+        for item in prompts(args.requests):
+            send(client, item)
             page.evaluate("() => refresh()")
             snap(380)
 
-        # Hold on the finished dashboard, then show the two tooltips.
+        # Hold on the finished dashboard, then show tooltips: savings, the rejected close match,
+        # and a request that shared an in-flight answer.
         snap(1800)
         box = page.locator("#savings").bounding_box()
         page.mouse.move(box["x"] + box["width"] * 0.8, box["y"] + box["height"] / 2)
         page.wait_for_timeout(300)  # let the tooltip finish fading in
         snap(2200)
-        box = page.locator("#latency").bounding_box()
-        page.mouse.move(box["x"] + box["width"] * 0.55, box["y"] + box["height"] * 0.7)
-        page.wait_for_timeout(300)
-        snap(2200)
+        for find in ("e => e.verification === 'rejected'", "e => e.coalesced"):
+            # Bars are drawn oldest first, each with a transparent hover target in the same order.
+            i = page.evaluate(f"() => last.events.slice().reverse().findIndex({find})")
+            box = page.locator('#latency rect[fill="transparent"]').nth(i).bounding_box()
+            page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] * 0.85)
+            page.wait_for_timeout(300)
+            snap(2400)
         browser.close()
 
     server.should_exit = True
