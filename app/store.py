@@ -1,7 +1,8 @@
 """Redis persistence: cached entries (source of truth for the FAISS index) and metrics.
 
 Key layout (prefix defaults to "semcache"):
-    {p}:entry:{id}   hash   namespace, prompt, response, embedding (float32 bytes), token usage, cost
+    {p}:entry:{id}   hash   namespace, prompt, response, embedding (float32 bytes; absent when the
+                            answer was stored while embeddings were down), token usage, cost
     {p}:exact:{namespace}:{sha256(prompt)}
                      string entry id, same TTL as the entry: serves exact repeats without an embedding
     {p}:next_id      int    entry id sequence
@@ -67,7 +68,8 @@ class RedisStore:
         return int(await self.redis.incr(self._key("next_id")))
 
     async def save_entry(self, entry: CacheEntry) -> None:
-        assert entry.embedding is not None
+        """Store an entry and its exact-repeat key. An entry saved while embeddings were down has no
+        embedding: it serves exact repeats only and is left out of FAISS."""
         key = self._key("entry", entry.id)
         mapping = {
             "namespace": entry.namespace,
@@ -79,8 +81,9 @@ class RedisStore:
             "cost_usd": entry.cost_usd,
             "created_at": entry.created_at,
             "hits": 0,
-            "embedding": np.asarray(entry.embedding, dtype=np.float32).tobytes(),
         }
+        if entry.embedding is not None:
+            mapping["embedding"] = np.asarray(entry.embedding, dtype=np.float32).tobytes()
         async with self.redis.pipeline(transaction=True) as pipe:
             pipe.hset(key, mapping=mapping)
             pipe.set(self._exact_key(entry.namespace, entry.prompt), entry.id)

@@ -77,7 +77,7 @@ class SemanticCache:
         verifier: HitVerifier | None = None,
     ) -> None:
         self.verifier = verifier
-        self._inflight: dict[tuple[str, str], asyncio.Future] = {}
+        self._inflight: dict[tuple[str, str, float], asyncio.Future] = {}
         self.embedder = embedder
         self.index = index
         self.store = store
@@ -252,21 +252,24 @@ class SemanticCache:
         result = await self.llm.complete(system, messages)
         llm_cost = self.pricing.llm_cost(result.input_tokens, result.output_tokens)
         entry_id = None
-        storable = embedding is not None and result.stop_reason == "end_turn" and bool(result.text.strip())
-        if storable:
+        # Without an embedding (OpenAI down) the answer is still stored, for exact repeats only:
+        # it goes to Redis with its exact-repeat key but not into FAISS.
+        vector = embedding.vector if embedding is not None else None
+        if result.stop_reason == "end_turn" and result.text.strip():
             try:
                 new_id = await self.store.next_id()
                 await self.store.save_entry(CacheEntry(
                     id=new_id, namespace=namespace, prompt=prompt, response=result.text, model=result.model,
                     input_tokens=result.input_tokens, output_tokens=result.output_tokens, cost_usd=llm_cost,
-                    created_at=time.time(), embedding=embedding.vector,
+                    created_at=time.time(), embedding=vector,
                 ))
-                self.index.add(namespace, new_id, embedding.vector)
+                if vector is not None:
+                    self.index.add(namespace, new_id, vector)
                 entry_id = new_id
             except Exception as exc:  # noqa: BLE001
                 cache_error = cache_error or f"cache store failed: {type(exc).__name__}"
                 log.warning("could not store the answer in the cache (%s)", exc)
-        elif embedding is not None:
+        else:
             log.info("not caching response with stop_reason=%s", result.stop_reason)
 
         latency = (time.perf_counter() - started) * 1000

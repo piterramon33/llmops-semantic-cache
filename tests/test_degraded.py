@@ -29,7 +29,8 @@ async def test_embedding_failure_falls_back_to_the_model(cache, llm, monkeypatch
     result = await cache.complete(Q)
     assert result.response.startswith("answer #1") and not result.cached
     assert result.cache_error == "embedding failed: OutOfCredits"
-    assert result.entry_id is None and cache.index.size == 0  # nothing stored without an embedding
+    # stored for exact repeats only: in Redis, not in FAISS
+    assert result.entry_id is not None and cache.index.size == 0
     assert len(llm.calls) == 1
 
     s = await cache.summary()

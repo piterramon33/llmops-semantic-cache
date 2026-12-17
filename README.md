@@ -36,7 +36,7 @@ A caching layer that sits in front of the Claude API and answers **semantically 
 | 02 Search | `app/vector_index.py` | Exact inner-product search (`IndexIDMap(IndexFlatIP)`) over earlier prompts in the same **namespace**. |
 | 03 Candidate hit | `app/cache.py` | If the best neighbour scores at or above `SIMILARITY_THRESHOLD` (default `0.92`), it becomes a candidate. |
 | 03b Verify hit | `app/verifier.py` | Claude Haiku 5.5 reads the new prompt, the cached prompt and the cached answer and returns a strict yes/no (structured output). Yes: the cached answer is served and the big model is not called. No: it's a miss. Exact repeats skip the check. |
-| 04 Miss | `app/llm.py`, `app/store.py` | Claude (`claude-opus-5-5`) answers; the embedding, answer and token usage go to Redis and FAISS. |
+| 04 Miss | `app/llm.py`, `app/store.py` | Claude (`claude-opus-5-5`) answers; the embedding, answer and token usage go to Redis and FAISS. If the embedding call failed, the answer still goes to Redis without an embedding, so exact repeats of it are served during the outage. |
 | 05 Track | `app/store.py`, `app/static/dashboard.html` | Hits, misses, dollars saved, embedding overhead and latency are counted in Redis and shown at `/dashboard`. |
 
 ### Correctness rules
@@ -45,7 +45,7 @@ A caching layer that sits in front of the Claude API and answers **semantically 
 - **Similar is not the same.** Embeddings capture what a question is about, not what it asks. In a live test with `text-embedding-3-small`, *"What are the main **drawbacks** of semantic caching…"* scored **0.931** against *"…main **benefits**…"*, higher than a genuine rewording (0.929), so no threshold separates them. That's why every non-identical hit is checked by Haiku before it is served. If the check fails (error, refusal, unparsable verdict), the candidate is not served: the model answers.
 - **Only good answers are cached.** Responses are stored only when `stop_reason == "end_turn"`. Refusals and truncated (`max_tokens`) answers are not.
 - **Redis is the source of truth.** Entries carry their embedding bytes and a TTL (`CACHE_TTL_SECONDS`, default 7 days). FAISS is rebuilt from Redis on startup. A FAISS match whose Redis entry has expired counts as a miss and is removed from the index.
-- **Never less available than the model alone.** If the embedding call fails (outage, rate limit, no credits) or Redis is unreachable, the request goes straight to Claude. The response carries a `cache_error` explaining why, and the dashboard counts it as "answered without the cache". Errors from Claude itself still reach the caller unchanged.
+- **Never less available than the model alone.** If the embedding call fails (outage, rate limit, no credits) or Redis is unreachable, the request goes straight to Claude. The response carries a `cache_error` explaining why, and the dashboard counts it as "answered without the cache". When only the embedding call failed, the answer is still stored for exact repeats (see step 04), so asking the same thing again during the outage costs nothing. Errors from Claude itself still reach the caller unchanged.
 - **Honest savings.** On a miss the entry stores its real token usage and cost. A hit is credited with that cost as *saved*. The dashboard also shows *net* savings after subtracting what every embedding call and every hit check cost.
 
 ## Quick start
@@ -130,12 +130,13 @@ Claude calls enable server-side **refusal fallbacks** (`fallbacks="default"`). I
 pytest -q
 ```
 
-The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), the exact-repeat shortcut (no embedding call, works while OpenAI is down, namespace-scoped, TTL, cleared with the cache), merging concurrent duplicates (one model call for five copies, different prompts kept apart, the leader failing, being cancelled or getting an uncacheable answer), falling back to the model when embeddings or Redis fail, and the request shape sent to OpenAI and Anthropic.
+The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), the exact-repeat shortcut (no embedding call, works while OpenAI is down, namespace-scoped, TTL, cleared with the cache), merging concurrent duplicates (one model call for five copies, different prompts kept apart, the leader failing, being cancelled or getting an uncacheable answer), falling back to the model when embeddings or Redis fail, storing answers for exact repeats while embeddings are down (kept out of FAISS and the index rebuild, TTL, cleared with the cache), and the request shape sent to OpenAI and Anthropic.
 
 ## Limits and next steps
 
 - **One process per cache.** The FAISS index and the map of in-flight requests live in memory, so run a single uvicorn worker (as the Dockerfile does) or one cache service per replica. For a shared index, move vectors to Redis Stack / RediSearch vector search.
 - **Exact search.** `IndexFlatIP` is exact and fine up to roughly a few hundred thousand entries per namespace. Beyond that, switch to `IndexHNSWFlat` or IVF.
+- **Answers stored during an embedding outage stay exact-only.** They have no embedding, so a reworded prompt never matches them, and they don't count in "cached entries" on the dashboard (which is the FAISS size). They are not embedded later, because an exact repeat is served before any embedding call; they expire with the TTL like any entry.
 - **Not every prompt should be cached.** Leave personalised or time-sensitive requests out with `bypass_cache: true`.
 
 ## License
