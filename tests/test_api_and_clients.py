@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -111,3 +114,28 @@ async def test_claude_client_request_shape_and_text_extraction():
     assert kw["output_config"] == {"effort": "medium"}
     assert kw["fallbacks"] == "default" and kw["betas"] == ["server-side-fallback-2026-07-01"]
     assert "temperature" not in kw and "thinking" not in kw
+
+
+FAKES_ONLY = """
+import sys
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from app.embeddings import OpenAIEmbedder
+from app.llm import ClaudeClient
+from app.verifier import ClaudeVerifier
+fake = SimpleNamespace()
+OpenAIEmbedder("text-embedding-3-small", 2, 0.02, client=fake)
+ClaudeClient("claude-opus-5-5", "medium", 16000, client=fake)
+ClaudeVerifier("claude-haiku-5-5", "low", client=fake)
+print(sorted(m for m in ("anthropic", "openai") if m in sys.modules))
+"""
+
+
+def test_fake_clients_never_import_the_sdks():
+    # The SDK imports are slow (minutes on a cold Windows disk), and tests always pass fakes.
+    # A fresh interpreter, so other tests importing anything can't hide a regression.
+    out = subprocess.run([sys.executable, "-c", FAKES_ONLY], capture_output=True, text=True, check=True,
+                         cwd=Path(__file__).resolve().parents[1])
+    assert out.stdout.strip() == "[]"

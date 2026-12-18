@@ -53,14 +53,17 @@ class ClaudeVerifier:
 
     def __init__(self, model: str = "claude-haiku-5-5", effort: str = "low", max_tokens: int = 2048,
                  client=None) -> None:
-        from anthropic import AsyncAnthropic  # lazy import so tests don't need credentials
-
         self.model = model
         self.effort = effort
         self.max_tokens = max_tokens
-        # Fail fast: a check that doesn't answer quickly is treated as a failure and the model
-        # answers, so a hit never waits on SDK retries (measured: warm checks take ~1.5-3 s).
-        self._client = client or AsyncAnthropic(timeout=10.0, max_retries=0)
+        if client is None:
+            # Imported only when it's needed: tests pass a fake and skip the SDK import (it's slow).
+            from anthropic import AsyncAnthropic
+
+            # Fail fast: a check that doesn't answer quickly is treated as a failure and the model
+            # answers, so a hit never waits on SDK retries (measured: warm checks take ~1.5-3 s).
+            client = AsyncAnthropic(timeout=10.0, max_retries=0)
+        self._client = client
 
     async def verify(self, new_prompt: str, cached_prompt: str, cached_response: str) -> Verdict:
         content = (

@@ -30,12 +30,15 @@ class ClaudeClient:
     """
 
     def __init__(self, model: str, effort: str, max_tokens: int, client=None) -> None:
-        from anthropic import AsyncAnthropic  # lazy import so tests don't need credentials
-
         self.model = model
         self.effort = effort
         self.max_tokens = max_tokens
-        self._client = client or AsyncAnthropic()
+        if client is None:
+            # Imported only when it's needed: tests pass a fake and skip the SDK import (it's slow).
+            from anthropic import AsyncAnthropic
+
+            client = AsyncAnthropic()
+        self._client = client
 
     async def complete(self, system: str | None, messages: list[dict]) -> LLMResult:
         kwargs = {}

@@ -36,14 +36,17 @@ class OpenAIEmbedder:
     """Embeds text with the OpenAI embeddings API (default: text-embedding-3-small)."""
 
     def __init__(self, model: str, dim: int, price_per_mtok: float, client=None) -> None:
-        from openai import AsyncOpenAI  # imported lazily so tests don't need a key
-
         self.model = model
         self.dim = dim
         self.price_per_mtok = price_per_mtok
-        # Fail fast: if embeddings are down the cache steps aside and the model answers directly,
-        # so SDK retry back-offs here would only add latency (measured: 3.2 s vs 0.35 s on a 429).
-        self._client = client or AsyncOpenAI(timeout=5.0, max_retries=0)
+        if client is None:
+            # Imported only when it's needed: tests pass a fake and skip the SDK import (it's slow).
+            from openai import AsyncOpenAI
+
+            # Fail fast: if embeddings are down the cache steps aside and the model answers directly,
+            # so SDK retry back-offs here would only add latency (measured: 3.2 s vs 0.35 s on a 429).
+            client = AsyncOpenAI(timeout=5.0, max_retries=0)
+        self._client = client
 
     async def embed(self, text: str) -> Embedding:
         response = await self._client.embeddings.create(model=self.model, input=text, dimensions=self.dim)
