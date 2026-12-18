@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
 
@@ -77,14 +78,35 @@ def build_cache(settings: Settings) -> SemanticCache:
     )
 
 
-def create_app(cache: SemanticCache | None = None) -> FastAPI:
+async def prune_periodically(cache: SemanticCache, interval: float) -> None:
+    """Keep FAISS in step with Redis TTLs. A failed sweep is logged and retried next time."""
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            removed = await cache.prune_expired()
+        except Exception as exc:  # noqa: BLE001 - the loop must outlive a Redis blip
+            log.warning("pruning expired entries failed (%s); will retry", exc)
+        else:
+            if removed:
+                log.info("dropped %d expired entries from the index", removed)
+
+
+def create_app(cache: SemanticCache | None = None, prune_interval: float | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.cache = cache or build_cache(get_settings())
         loaded = await app.state.cache.rebuild_index()
         log.info("semantic cache ready: %d entries loaded from Redis", loaded)
-        yield
-        await app.state.cache.store.redis.aclose()
+        interval = get_settings().prune_interval_seconds if prune_interval is None else prune_interval
+        pruner = asyncio.create_task(prune_periodically(app.state.cache, interval)) if interval > 0 else None
+        try:
+            yield
+        finally:
+            if pruner is not None:
+                pruner.cancel()
+                with suppress(asyncio.CancelledError):
+                    await pruner
+            await app.state.cache.store.redis.aclose()
 
     app = FastAPI(title="LLMOps Semantic Cache", version="0.1.0", lifespan=lifespan)
 

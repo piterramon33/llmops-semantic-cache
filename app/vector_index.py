@@ -52,10 +52,24 @@ class VectorIndex:
         return [(int(i), float(s)) for i, s in zip(ids[0], scores[0]) if i != -1]
 
     def remove(self, namespace: str, entry_id: int) -> None:
+        self.remove_many(namespace, [entry_id])
+
+    def remove_many(self, namespace: str, entry_ids: list[int]) -> int:
+        """Remove ids from one namespace in a single pass (a flat index compacts on every removal).
+        A namespace left empty is dropped, since every new conversation turn creates one."""
         with self._lock:
             index = self._indexes.get(namespace)
-            if index is not None:
-                index.remove_ids(np.array([entry_id], dtype=np.int64))
+            if index is None or not entry_ids:
+                return 0
+            removed = int(index.remove_ids(np.array(entry_ids, dtype=np.int64)))
+            if index.ntotal == 0:
+                del self._indexes[namespace]
+            return removed
+
+    def ids(self) -> dict[str, list[int]]:
+        """A snapshot of every entry id held, by namespace."""
+        with self._lock:
+            return {ns: faiss.vector_to_array(index.id_map).tolist() for ns, index in self._indexes.items()}
 
     def clear(self) -> None:
         with self._lock:

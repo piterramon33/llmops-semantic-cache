@@ -96,6 +96,19 @@ class SemanticCache:
                 loaded += 1
         return loaded
 
+    async def prune_expired(self) -> int:
+        """Drop from FAISS every entry whose Redis entry has expired or been evicted.
+
+        Without this, an expired entry only leaves FAISS if a search ranks it above the threshold,
+        so a long-running process would keep every vector it ever stored. Redis is asked first and
+        nothing is removed if it fails. An id can't be in FAISS before its entry is in Redis
+        (entries are saved before they are indexed) and ids are never reused, so a missing entry
+        really is gone. Returns the number of vectors removed.
+        """
+        held = self.index.ids()
+        alive = await self.store.existing([i for ids in held.values() for i in ids])
+        return sum(self.index.remove_many(ns, [i for i in ids if i not in alive]) for ns, ids in held.items())
+
     async def clear(self) -> int:
         self.index.clear()
         return await self.store.clear_entries()

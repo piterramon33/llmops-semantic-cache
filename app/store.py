@@ -112,6 +112,19 @@ class RedisStore:
             return None
         return self._decode(entry_id, raw, with_embedding)
 
+    async def existing(self, entry_ids: list[int], batch: int = 1000) -> set[int]:
+        """The ids among entry_ids whose entry is still in Redis (not expired or evicted).
+        Raises on a Redis error rather than guessing, so a caller never drops live entries."""
+        alive: set[int] = set()
+        for start in range(0, len(entry_ids), batch):
+            chunk = entry_ids[start:start + batch]
+            async with self.redis.pipeline(transaction=False) as pipe:
+                for entry_id in chunk:
+                    pipe.exists(self._key("entry", entry_id))
+                found = await pipe.execute()
+            alive.update(entry_id for entry_id, hit in zip(chunk, found) if hit)
+        return alive
+
     async def record_entry_hit(self, entry_id: int) -> None:
         await self.redis.hincrby(self._key("entry", entry_id), "hits", 1)
 
