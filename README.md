@@ -85,7 +85,7 @@ No OpenAI key? Set `EMBEDDER=hashing` to use an offline bag-of-words embedder. I
 | `GET` | `/api/metrics` | Summary (hit rate, saved / net saved USD, spend, latency) and recent request events |
 | `DELETE` | `/api/cache?reset_metrics=true` | Drop all cached entries (and optionally the counters) |
 | `GET` | `/dashboard` | Live dashboard, refreshes every 5 s |
-| `GET` | `/healthz` | Redis ping and index size |
+| `GET` | `/healthz` | Redis check, stored entries and index size |
 
 Example response:
 
@@ -131,13 +131,13 @@ Claude calls enable server-side **refusal fallbacks** (`fallbacks="default"`). I
 pytest -q
 ```
 
-The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, pruning expired entries from the index (nothing removed when Redis fails, emptied namespaces dropped, the loop surviving a failed sweep), metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), the exact-repeat shortcut (no embedding call, works while OpenAI is down, namespace-scoped, TTL, cleared with the cache), merging concurrent duplicates (one model call for five copies, different prompts kept apart, the leader failing, being cancelled or getting an uncacheable answer), falling back to the model when embeddings or Redis fail, storing answers for exact repeats while embeddings are down (kept out of FAISS and the index rebuild, TTL, cleared with the cache), and the request shape sent to OpenAI and Anthropic.
+The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, pruning expired entries from the index (nothing removed when Redis fails, emptied namespaces dropped, the loop surviving a failed sweep), metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), the exact-repeat shortcut (no embedding call, works while OpenAI is down, namespace-scoped, TTL, cleared with the cache), merging concurrent duplicates (one model call for five copies, different prompts kept apart, the leader failing, being cancelled or getting an uncacheable answer), falling back to the model when embeddings or Redis fail, storing answers for exact repeats while embeddings are down (kept out of FAISS and the index rebuild, TTL, cleared with the cache), counting stored entries (including exact-only ones, after expiry and after a restart), and the request shape sent to OpenAI and Anthropic.
 
 ## Limits and next steps
 
 - **One process per cache.** The FAISS index and the map of in-flight requests live in memory, so run a single uvicorn worker (as the Dockerfile does) or one cache service per replica. For a shared index, move vectors to Redis Stack / RediSearch vector search.
 - **Exact search.** `IndexFlatIP` is exact and fine up to roughly a few hundred thousand entries per namespace. Beyond that, switch to `IndexHNSWFlat` or IVF.
-- **Answers stored during an embedding outage stay exact-only.** They have no embedding, so a reworded prompt never matches them, and they don't count in "cached entries" on the dashboard (which is the FAISS size). They are not embedded later, because an exact repeat is served before any embedding call; they expire with the TTL like any entry.
+- **Answers stored during an embedding outage stay exact-only.** They have no embedding, so a reworded prompt never matches them. The dashboard counts them in "cached entries" and shows how many there are. They are not embedded later, because an exact repeat is served before any embedding call; they expire with the TTL like any entry.
 - **Not every prompt should be cached.** Leave personalised or time-sensitive requests out with `bypass_cache: true`.
 
 ## License

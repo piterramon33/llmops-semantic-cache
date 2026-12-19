@@ -5,6 +5,8 @@ Key layout (prefix defaults to "semcache"):
                             answer was stored while embeddings were down), token usage, cost
     {p}:exact:{namespace}:{sha256(prompt)}
                      string entry id, same TTL as the entry: serves exact repeats without an embedding
+    {p}:entries      zset   entry id -> expiry time, to count live entries without scanning
+    {p}:exact_only   zset   the same, for entries stored without an embedding
     {p}:next_id      int    entry id sequence
     {p}:metrics      hash   counters for the dashboard
     {p}:events       list   most recent request events (JSON), newest first
@@ -87,10 +89,54 @@ class RedisStore:
         async with self.redis.pipeline(transaction=True) as pipe:
             pipe.hset(key, mapping=mapping)
             pipe.set(self._exact_key(entry.namespace, entry.prompt), entry.id)
+            expires = entry.created_at + self.ttl_seconds if self.ttl_seconds > 0 else float("inf")
+            self._track(pipe, entry.id, expires, exact_only=entry.embedding is None)
             if self.ttl_seconds > 0:
                 pipe.expire(key, self.ttl_seconds)
                 pipe.expire(self._exact_key(entry.namespace, entry.prompt), self.ttl_seconds)
             await pipe.execute()
+
+    def _track(self, pipe, entry_id: int, expires: float, exact_only: bool) -> None:
+        """Index an entry by expiry time so entries can be counted without scanning Redis.
+        One saved while embeddings were down is also tracked as exact-repeat only."""
+        pipe.zadd(self._key("entries"), {str(entry_id): expires})
+        if exact_only:
+            pipe.zadd(self._key("exact_only"), {str(entry_id): expires})
+
+    async def track_existing(self, entries: list[tuple[int, bool]]) -> None:
+        """Track (id, exact_only) entries already in Redis, such as ones saved before counting
+        existed. Their expiry comes from Redis, since the TTL setting may have changed since."""
+        if not entries:
+            return
+        async with self.redis.pipeline(transaction=False) as pipe:
+            for entry_id, _ in entries:
+                pipe.ttl(self._key("entry", entry_id))
+            ttls = await pipe.execute()
+        now = time.time()
+        async with self.redis.pipeline(transaction=False) as pipe:
+            for (entry_id, exact_only), ttl in zip(entries, ttls):
+                if ttl != -2:  # -2: already gone, -1: never expires
+                    self._track(pipe, entry_id, float("inf") if ttl == -1 else now + ttl, exact_only)
+            await pipe.execute()
+
+    async def forget(self, entry_ids: list[int]) -> None:
+        """Stop counting entries found gone before their expiry time (evicted or deleted)."""
+        if entry_ids:
+            members = [str(i) for i in entry_ids]
+            async with self.redis.pipeline(transaction=False) as pipe:
+                pipe.zrem(self._key("entries"), *members)
+                pipe.zrem(self._key("exact_only"), *members)
+                await pipe.execute()
+
+    async def count_entries(self) -> tuple[int, int]:
+        """(stored entries, of which exact-repeat only), leaving out expired ones."""
+        now = time.time()
+        async with self.redis.pipeline(transaction=True) as pipe:
+            for name in ("entries", "exact_only"):
+                pipe.zremrangebyscore(self._key(name), "-inf", now)
+                pipe.zcard(self._key(name))
+            _, total, _, exact_only = await pipe.execute()
+        return int(total), int(exact_only)
 
     def _exact_key(self, namespace: str, prompt: str) -> str:
         digest = hashlib.sha256(prompt.strip().encode()).hexdigest()[:32]
@@ -143,6 +189,7 @@ class RedisStore:
             deleted += await self.redis.delete(key)
         async for key in self.redis.scan_iter(match=self._key("exact", "*"), count=500):
             await self.redis.delete(key)
+        await self.redis.delete(self._key("entries"), self._key("exact_only"))
         return deleted
 
     @staticmethod

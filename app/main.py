@@ -138,8 +138,9 @@ def create_app(cache: SemanticCache | None = None, prune_interval: float | None 
     @app.get("/healthz")
     async def healthz(request: Request) -> dict:
         cache = get_cache(request)
-        await cache.store.redis.ping()
-        return {"status": "ok", "cache_entries": cache.index.size, "namespaces": cache.index.namespaces}
+        stored, _ = await cache.store.count_entries()  # also proves Redis answers
+        return {"status": "ok", "cache_entries": stored, "indexed_entries": cache.index.size,
+                "namespaces": cache.index.namespaces}
 
     @app.get("/dashboard", include_in_schema=False)
     async def dashboard() -> FileResponse:

@@ -90,10 +90,16 @@ class SemanticCache:
         """Load every unexpired entry from Redis into FAISS. Returns the number loaded."""
         self.index.clear()
         loaded = 0
+        found: list[tuple[int, bool]] = []
         async for entry in self.store.iter_entries():
             if entry.embedding is not None and entry.embedding.shape[0] == self.index.dim:
                 self.index.add(entry.namespace, entry.id, entry.embedding)
                 loaded += 1
+            found.append((entry.id, entry.embedding is None))
+            if len(found) >= 500:
+                await self.store.track_existing(found)
+                found = []
+        await self.store.track_existing(found)
         return loaded
 
     async def prune_expired(self) -> int:
@@ -106,7 +112,9 @@ class SemanticCache:
         really is gone. Returns the number of vectors removed.
         """
         held = self.index.ids()
-        alive = await self.store.existing([i for ids in held.values() for i in ids])
+        every_id = [i for ids in held.values() for i in ids]
+        alive = await self.store.existing(every_id)
+        await self.store.forget([i for i in every_id if i not in alive])
         return sum(self.index.remove_many(ns, [i for i in ids if i not in alive]) for ns, ids in held.items())
 
     async def clear(self) -> int:
@@ -365,6 +373,7 @@ class SemanticCache:
     async def summary(self) -> dict:
         """Step 05: numbers for the dashboard."""
         m = await self.store.metrics()
+        stored, exact_only = await self.store.count_entries()
         requests, hits, misses, lookups = m["requests"], m["hits"], m["misses"], m["lookups"]
         return {
             "requests": int(requests),
@@ -384,7 +393,8 @@ class SemanticCache:
             "avg_hit_latency_ms": m["hit_latency_ms_total"] / served if (served := hits - m["coalesced"]) else 0.0,
             "avg_miss_latency_ms": m["miss_latency_ms_total"] / misses if misses else 0.0,
             "not_stored": int(m["not_stored"]),
-            "cache_entries": self.index.size,
+            "cache_entries": stored,
+            "exact_only_entries": exact_only,
             "threshold": self.threshold,
             "model": self.llm.model,
         }

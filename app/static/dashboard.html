@@ -206,7 +206,7 @@ function render() {
   if (!last) return;
   const { summary: s, events } = last;
   const ordered = events.slice().reverse(); // oldest first
-  $("meta").textContent = `${s.model} · threshold ${s.threshold} · ${s.cache_entries} cached entries · updated ${new Date().toLocaleTimeString()}`;
+  $("meta").textContent = `${s.model} · threshold ${s.threshold} · ${s.cache_entries} cached ${s.cache_entries === 1 ? "entry" : "entries"}${s.exact_only_entries ? ` (${s.exact_only_entries} for exact repeats only)` : ""} · updated ${new Date().toLocaleTimeString()}`;
   $("hit-rate").textContent = (s.hit_rate * 100).toFixed(1) + "%";
   $("hit-sub").textContent = `${s.hits} hits / ${s.misses} misses` + (s.rejected ? ` · ${s.rejected} close ${s.rejected === 1 ? "match" : "matches"} rejected` : "") + (s.coalesced ? ` · ${s.coalesced} shared in flight` : "");
   $("saved").textContent = usd(s.saved_usd);
