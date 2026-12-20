@@ -35,22 +35,41 @@ async def test_embedding_failure_falls_back_to_the_model(cache, llm, monkeypatch
 
     s = await cache.summary()
     assert (s["requests"], s["misses"], s["degraded"]) == (1, 1, 1)
-    assert s["hit_rate"] == 0.0  # no lookup happened, so it doesn't drag the hit rate down
+    assert s["hit_rate"] == 0.0  # the exact-repeat lookup ran and missed
     events = await cache.store.events()
     assert events[0]["cache_error"] == "embedding failed: OutOfCredits"
 
 
-async def test_hit_rate_counts_only_real_lookups(cache, monkeypatch):
+async def test_misses_during_an_embedding_outage_count_in_the_hit_rate(cache, monkeypatch):
     await cache.complete(Q)  # miss, stored
     await cache.complete(Q)  # hit
     original = cache.embedder.embed
     monkeypatch.setattr(cache.embedder, "embed", _raise)
-    # degraded: answered by the model, no lookup (a reworded prompt, since an exact repeat needs no embedding)
+    # degraded: only the exact-repeat lookup ran, and a reworded prompt misses it
     await cache.complete([{"role": "user", "content": "tell me the capital of France please"}])
     monkeypatch.setattr(cache.embedder, "embed", original)
     s = await cache.summary()
     assert (s["requests"], s["hits"], s["degraded"]) == (3, 1, 1)
-    assert s["hit_rate"] == pytest.approx(0.5)
+    assert s["hit_rate"] == pytest.approx(1 / 3)
+
+
+async def test_hit_rate_matches_hits_and_misses_throughout_an_outage(cache, monkeypatch):
+    monkeypatch.setattr(cache.embedder, "embed", _raise)
+    other = [{"role": "user", "content": "How do I rotate my API key?"}]
+    for messages in (Q, Q, other, other):
+        await cache.complete(messages)
+    s = await cache.summary()
+    assert (s["hits"], s["misses"]) == (2, 2) and s["hit_rate"] == pytest.approx(0.5)
+
+
+async def test_requests_redis_never_looked_up_stay_out_of_the_hit_rate(cache, monkeypatch):
+    await cache.complete(Q)  # miss
+    await cache.complete(Q)  # hit
+    monkeypatch.setattr(cache.store, "get_exact", _redis_down)
+    monkeypatch.setattr(cache, "lookup", _redis_down)
+    assert (await cache.complete(Q)).cache_error == "cache lookup failed: ConnectionError"
+    s = await cache.summary()
+    assert (s["requests"], s["misses"]) == (3, 2) and s["hit_rate"] == pytest.approx(0.5)
 
 
 async def test_redis_failure_during_lookup_falls_back(cache, llm, monkeypatch):

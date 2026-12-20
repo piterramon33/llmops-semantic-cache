@@ -228,12 +228,16 @@ class SemanticCache:
         # The cache must never make the app less available than calling the model directly:
         # if embeddings or Redis fail, log it, skip the cache and answer from the model.
         cache_error: str | None = None
+        # True once Redis has answered either lookup. Only these requests count towards the hit rate,
+        # so a miss during an embedding outage counts just like the exact repeats served during it.
+        looked_up = False
 
         # Step 00: an exact repeat (same prompt text in the same namespace) needs no embedding and no
         # check, so serve it straight from Redis. This also keeps repeats working when OpenAI is down.
         if not bypass_cache:
             try:
                 exact = await self.store.get_exact(namespace, prompt)
+                looked_up = True
             except Exception as exc:  # noqa: BLE001 - fall through to the semantic path
                 exact = None
                 log.warning("exact-match lookup failed (%s); trying the semantic path", exc)
@@ -251,7 +255,6 @@ class SemanticCache:
         embedding_cost = self.pricing.embedding_cost(embedding.tokens) if embedding else 0.0
 
         # Steps 02-03: search the cache; serve a hit above the threshold once the verifier agrees.
-        looked_up = False
         verification: str | None = None
         verify_cost = 0.0
         if embedding is not None and not bypass_cache:
