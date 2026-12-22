@@ -133,6 +133,21 @@ pytest -q
 
 The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, pruning expired entries from the index (nothing removed when Redis fails, emptied namespaces dropped, the loop surviving a failed sweep), metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), the exact-repeat shortcut (no embedding call, works while OpenAI is down, namespace-scoped, TTL, cleared with the cache), merging concurrent duplicates (one model call for five copies, different prompts kept apart, the leader failing, being cancelled or getting an uncacheable answer), falling back to the model when embeddings or Redis fail, storing answers for exact repeats while embeddings are down (kept out of FAISS and the index rebuild, TTL, cleared with the cache), counting stored entries (including exact-only ones, after expiry and after a restart), and the request shape sent to OpenAI and Anthropic.
 
+### Live check
+
+`scripts/live_check.py` runs the app against the real OpenAI and Anthropic APIs and checks what it reports, in three runs:
+
+1. **Answers expire.** With a 20-second TTL, a stored answer is counted and indexed, then leaves both.
+2. **Embedding outage.** With the OpenAI key swapped for an invalid one, a miss is still answered, an exact repeat comes from the cache, the hit rate counts the misses, and the answers are kept for exact repeats only.
+3. **Restart.** The answers from run 2 are still counted.
+
+```bash
+python scripts/live_check.py --fakeredis                          # no Redis server needed
+python scripts/live_check.py --redis-url redis://localhost:6379/0  # a real Redis
+```
+
+It needs `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`, from the environment or `.env`. It makes three short Claude calls at low effort, well under one cent in total, and stops before any call if a key is missing. It starts the app itself on port 8020 (`--port` to change it), writes under a key prefix of its own and deletes those keys at the end, so an existing cache is left alone. With `--fakeredis`, Redis's own expiry and eviction are fakeredis's, so use a real Redis to check those.
+
 ## Limits and next steps
 
 - **One process per cache.** The FAISS index and the map of in-flight requests live in memory, so run a single uvicorn worker (as the Dockerfile does) or one cache service per replica. For a shared index, move vectors to Redis Stack / RediSearch vector search.
