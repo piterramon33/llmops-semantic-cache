@@ -82,3 +82,49 @@ def test_healthz_reports_stored_and_indexed_entries(redis, llm):
         client.post("/v1/chat", json={"prompt": "How do I rotate my API key?"})
         body = client.get("/healthz").json()
     assert (body["cache_entries"], body["indexed_entries"]) == (2, 1)
+
+
+async def exact_only_entry(cache) -> int:
+    """Store B while embeddings are down; return its entry id."""
+    embedder = counted(cache)
+    embedder.fail = True
+    result = await cache.complete(B)
+    embedder.fail = False
+    return result.entry_id
+
+
+async def exact_key_for(redis, entry_id: int) -> str:
+    for key in [k async for k in redis.scan_iter("test:exact:*")]:
+        if int(await redis.get(key)) == entry_id:
+            return key
+    raise AssertionError(f"no exact key for entry {entry_id}")
+
+
+async def test_the_sweep_stops_counting_an_evicted_exact_only_answer(cache, redis):
+    await cache.complete(A)
+    gone = await exact_only_entry(cache)
+    # Redis evicts the answer and its exact key, so no lookup will ever notice.
+    await redis.delete(f"test:entry:{gone}", await exact_key_for(redis, gone))
+    assert await counts(cache) == (2, 1)
+
+    assert await cache.prune_expired() == 0  # no vector to remove: it was never indexed
+    assert await counts(cache) == (1, 0)
+    assert (await cache.complete(A)).cached  # the indexed answer is untouched
+
+
+async def test_an_exact_lookup_that_finds_the_answer_gone_stops_counting_it(cache, redis):
+    gone = await exact_only_entry(cache)
+    entry = await cache.store.get_entry(gone)
+    await redis.delete(f"test:entry:{gone}")  # evicted; its exact key is still there
+    assert await counts(cache) == (1, 1)
+
+    assert await cache.store.get_exact(entry.namespace, entry.prompt) is None
+    assert await counts(cache) == (0, 0)  # at once, not at the next sweep
+
+
+async def test_the_sweep_keeps_live_exact_only_answers(cache, redis):
+    await cache.complete(A)
+    await exact_only_entry(cache)
+    assert await cache.prune_expired() == 0
+    assert await counts(cache) == (2, 1)
+    assert (await cache.complete(B)).cached  # still served as an exact repeat

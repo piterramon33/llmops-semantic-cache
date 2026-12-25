@@ -44,7 +44,7 @@ A caching layer that sits in front of the Claude API and answers **semantically 
 - **Scoped matches.** A namespace is a hash of model + system prompt + all earlier turns. A prompt can only match prompts asked in exactly the same context. Similar wording under a different system prompt or a different conversation never hits.
 - **Similar is not the same.** Embeddings capture what a question is about, not what it asks. In a live test with `text-embedding-3-small`, *"What are the main **drawbacks** of semantic caching…"* scored **0.931** against *"…main **benefits**…"*, higher than a genuine rewording (0.929), so no threshold separates them. That's why every non-identical hit is checked by Haiku before it is served. If the check fails (error, refusal, unparsable verdict), the candidate is not served: the model answers.
 - **Only good answers are cached.** Responses are stored only when `stop_reason == "end_turn"`. Refusals and truncated (`max_tokens`) answers are not.
-- **Redis is the source of truth.** Entries carry their embedding bytes and a TTL (`CACHE_TTL_SECONDS`, default 7 days). FAISS is rebuilt from Redis on startup. A FAISS match whose Redis entry has expired counts as a miss and is removed from the index. Every `PRUNE_INTERVAL_SECONDS` (default 10 minutes) the server also asks Redis which indexed entries still exist and drops the rest, so expired or evicted entries don't pile up in memory. If Redis can't answer, nothing is removed.
+- **Redis is the source of truth.** Entries carry their embedding bytes and a TTL (`CACHE_TTL_SECONDS`, default 7 days). FAISS is rebuilt from Redis on startup. A FAISS match whose Redis entry has expired counts as a miss and is removed from the index. Every `PRUNE_INTERVAL_SECONDS` (default 10 minutes) the server also asks Redis which indexed entries still exist and drops the rest, so expired or evicted entries don't pile up in memory. The same sweep checks the answers kept for exact repeats only, so one Redis evicts early stops being counted in "cached entries". If Redis can't answer, nothing is removed.
 - **Never less available than the model alone.** If the embedding call fails (outage, rate limit, no credits) or Redis is unreachable, the request goes straight to Claude. The response carries a `cache_error` explaining why, and the dashboard counts it as "answered without the cache". It still counts towards the hit rate if Redis could check for an exact repeat. When only the embedding call failed, the answer is still stored for exact repeats (see step 04), so asking the same thing again during the outage costs nothing. Errors from Claude itself still reach the caller unchanged.
 - **Honest savings.** On a miss the entry stores its real token usage and cost. A hit is credited with that cost as *saved*. The dashboard also shows *net* savings after subtracting what every embedding call and every hit check cost.
 
@@ -114,7 +114,7 @@ All settings come from environment variables (see `.env.example`):
 |---|---|---|
 | `SIMILARITY_THRESHOLD` | `0.92` | Higher means fewer but safer hits. Tune it on your own traffic: log a sample of hits and check the answers really fit. |
 | `CACHE_TTL_SECONDS` | `604800` | `0` disables expiry. Keep it short for time-sensitive answers. |
-| `PRUNE_INTERVAL_SECONDS` | `600` | How often expired or evicted entries are dropped from the in-memory index. `0` disables it. |
+| `PRUNE_INTERVAL_SECONDS` | `600` | How often expired or evicted entries are dropped from the in-memory index and the entry count. `0` disables it. |
 | `CLAUDE_MODEL` / `CLAUDE_EFFORT` | `claude-opus-5-5` / `medium` | Effort is `low`…`max`. |
 | `LLM_INPUT_PRICE_PER_MTOK` / `LLM_OUTPUT_PRICE_PER_MTOK` | `4.00` / `20.00` | Used to price misses and savings. Update them if you change model or prices change. |
 | `EMBEDDING_MODEL` / `EMBEDDING_PRICE_PER_MTOK` | `text-embedding-3-small` / `0.02` | |
@@ -152,7 +152,7 @@ It needs `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`, from the environment or `.env
 
 - **One process per cache.** The FAISS index and the map of in-flight requests live in memory, so run a single uvicorn worker (as the Dockerfile does) or one cache service per replica. For a shared index, move vectors to Redis Stack / RediSearch vector search.
 - **Exact search.** `IndexFlatIP` is exact and fine up to roughly a few hundred thousand entries per namespace. Beyond that, switch to `IndexHNSWFlat` or IVF.
-- **Answers stored during an embedding outage stay exact-only.** They have no embedding, so a reworded prompt never matches them. The dashboard counts them in "cached entries" and shows how many there are. They are not embedded later, because an exact repeat is served before any embedding call; they expire with the TTL like any entry.
+- **Answers stored during an embedding outage stay exact-only.** They have no embedding, so a reworded prompt never matches them. The dashboard counts them in "cached entries" and shows how many there are. They are not embedded later, because an exact repeat is served before any embedding call; they expire with the TTL like any entry. If Redis evicts one early to free memory, it stops being counted the next time its prompt is asked, or at the next sweep.
 - **Not every prompt should be cached.** Leave personalised or time-sensitive requests out with `bypass_cache: true`.
 
 ## License

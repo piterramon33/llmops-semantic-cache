@@ -110,9 +110,14 @@ class SemanticCache:
         nothing is removed if it fails. An id can't be in FAISS before its entry is in Redis
         (entries are saved before they are indexed) and ids are never reused, so a missing entry
         really is gone. Returns the number of vectors removed.
+
+        Answers stored for exact repeats only are never in FAISS, so they are checked too: one that
+        Redis evicted before its expiry time stops being counted here instead of at that time.
         """
         held = self.index.ids()
         every_id = [i for ids in held.values() for i in ids]
+        indexed = set(every_id)
+        every_id += [i for i in await self.store.exact_only_ids() if i not in indexed]
         alive = await self.store.existing(every_id)
         await self.store.forget([i for i in every_id if i not in alive])
         return sum(self.index.remove_many(ns, [i for i in ids if i not in alive]) for ns, ids in held.items())

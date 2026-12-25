@@ -138,6 +138,12 @@ class RedisStore:
             _, total, _, exact_only = await pipe.execute()
         return int(total), int(exact_only)
 
+    async def exact_only_ids(self) -> list[int]:
+        """Ids counted as exact-repeat only and not yet past their expiry time. FAISS never holds
+        these, so the periodic sweep asks Redis about them separately."""
+        members = await self.redis.zrangebyscore(self._key("exact_only"), time.time(), "+inf")
+        return [int(_s(m)) for m in members]
+
     def _exact_key(self, namespace: str, prompt: str) -> str:
         digest = hashlib.sha256(prompt.strip().encode()).hexdigest()[:32]
         return self._key("exact", namespace, digest)
@@ -147,9 +153,15 @@ class RedisStore:
         raw_id = await self.redis.get(self._exact_key(namespace, prompt))
         if raw_id is None:
             return None
-        entry = await self.get_entry(int(_s(raw_id)))
-        if entry is None or entry.namespace != namespace or entry.prompt.strip() != prompt.strip():
-            return None  # expired, or (vanishingly unlikely) a hash collision
+        entry_id = int(_s(raw_id))
+        entry = await self.get_entry(entry_id)
+        if entry is None:
+            # The key outlived its entry, so Redis evicted or deleted the entry early. Stop counting
+            # it now rather than at its expiry time. (Saves write both in one transaction.)
+            await self.forget([entry_id])
+            return None
+        if entry.namespace != namespace or entry.prompt.strip() != prompt.strip():
+            return None  # (vanishingly unlikely) a hash collision
         return entry
 
     async def get_entry(self, entry_id: int, with_embedding: bool = False) -> CacheEntry | None:
