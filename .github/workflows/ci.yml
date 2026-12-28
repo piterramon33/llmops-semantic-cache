@@ -41,7 +41,8 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -r requirements-dev.txt
-      - name: Run against real Redis (fails if any test was skipped)
+      - name: Run against real Redis (fails if any test fails or was skipped)
+        shell: bash  # bash with pipefail, so a pytest failure isn't hidden by tee
         run: |
           pytest -q -rs tests/test_real_redis.py 2>&1 | tee pytest.out
           ! grep -q skipped pytest.out
