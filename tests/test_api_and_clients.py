@@ -20,7 +20,7 @@ from .conftest import make_cache
 
 @pytest.fixture
 def client(redis, llm):
-    with TestClient(create_app(make_cache(redis, llm))) as c:
+    with TestClient(create_app(make_cache(redis, llm), api_key="")) as c:  # open, whatever .env says
         yield c
 
 

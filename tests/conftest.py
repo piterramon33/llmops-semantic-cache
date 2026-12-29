@@ -4,11 +4,22 @@ import fakeredis
 import pytest
 
 from app.cache import Pricing, SemanticCache
+from app.config import get_settings
 from app.embeddings import HashingEmbedder
 from app.llm import LLMResult
 from app.store import RedisStore
 from app.vector_index import VectorIndex
 from app.verifier import Verdict
+
+
+@pytest.fixture(autouse=True)
+def no_api_key_from_env_file(monkeypatch):
+    """A CACHE_API_KEY in a developer's .env must not make the API tests answer 401.
+    The environment wins over .env; tests that want a key pass api_key= or set it themselves."""
+    monkeypatch.setenv("CACHE_API_KEY", "")
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 class FakeLLM:

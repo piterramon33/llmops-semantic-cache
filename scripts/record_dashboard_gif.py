@@ -99,7 +99,7 @@ def start_server() -> uvicorn.Server:
         pricing=Pricing(4.0, 20.0, 0.0, verify_input_per_mtok=0.10, verify_output_per_mtok=0.50),
         threshold=0.75, verifier=StubVerifier(),
     )
-    server = uvicorn.Server(uvicorn.Config(create_app(cache), host="127.0.0.1", port=PORT, log_level="warning"))
+    server = uvicorn.Server(uvicorn.Config(create_app(cache, api_key=""), host="127.0.0.1", port=PORT, log_level="warning"))
     threading.Thread(target=server.run, daemon=True).start()
     for _ in range(100):
         try:

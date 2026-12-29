@@ -51,6 +51,12 @@
   .badge { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
   .badge i { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
   .empty { color: var(--text-secondary); padding: 24px 0; text-align: center; }
+  .keyform { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 16px; padding: 14px 16px; }
+  .keyform[hidden] { display: none; }
+  .keyform input { font: inherit; padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px;
+                   background: var(--surface-0); color: var(--text-primary); min-width: 240px; }
+  .keyform button { font: inherit; padding: 6px 12px; border: 1px solid var(--border); border-radius: 6px;
+                    background: var(--series-1); color: #fff; cursor: pointer; }
 </style>
 </head>
 <body>
@@ -59,6 +65,12 @@
     <h1>Semantic cache</h1>
     <span class="meta" id="meta">loading…</span>
   </header>
+
+  <form class="panel keyform" id="keyform" hidden>
+    <label for="key">This cache needs its API key (CACHE_API_KEY).</label>
+    <input id="key" type="password" autocomplete="off" required>
+    <button type="submit">Show metrics</button>
+  </form>
 
   <section class="tiles" aria-label="Key numbers">
     <div class="tile"><div class="label">Hit rate</div><div class="value" id="hit-rate">–</div><div class="sub" id="hit-sub"></div></div>
@@ -221,14 +233,34 @@ function render() {
   drawSavings(ordered); drawLatency(ordered); drawTable(ordered);
 }
 
+// The key lives in sessionStorage: it is gone when the tab closes.
 async function refresh() {
+  if (!$("keyform").hidden) return;  // waiting for the key; don't poll meanwhile
   try {
-    last = await (await fetch("/api/metrics?events=200")).json();
+    const key = sessionStorage.getItem("cacheApiKey");
+    const res = await fetch("/api/metrics?events=200", key ? { headers: { Authorization: "Bearer " + key } } : {});
+    if (res.status === 401) {
+      sessionStorage.removeItem("cacheApiKey");
+      $("meta").textContent = key ? "that key was not accepted" : "API key needed";
+      $("keyform").hidden = false;
+      $("key").focus();
+      return;
+    }
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    last = await res.json();
     render();
   } catch (err) {
     $("meta").textContent = "could not load metrics: " + err;
   }
 }
+$("keyform").addEventListener("submit", (ev) => {
+  ev.preventDefault();
+  sessionStorage.setItem("cacheApiKey", $("key").value.trim());
+  $("key").value = "";
+  $("keyform").hidden = true;
+  $("meta").textContent = "loading…";
+  refresh();
+});
 refresh();
 setInterval(refresh, 5000);
 window.addEventListener("resize", render);

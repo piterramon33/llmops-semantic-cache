@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     # --- Infrastructure ---------------------------------------------------
     redis_url: str = "redis://localhost:6379/0"
     redis_prefix: str = "semcache"
+    # When set, /v1/chat, /api/metrics and /api/cache need "Authorization: Bearer <key>".
+    # Empty leaves them open: fine on your own machine, not on a server others can reach.
+    cache_api_key: str = ""
 
     # --- Embeddings (OpenAI) ----------------------------------------------
     # "openai" for production; "hashing" is an offline bag-of-words embedder for demos and tests.

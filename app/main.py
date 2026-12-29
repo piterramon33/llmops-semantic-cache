@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, model_validator
 
 from .cache import CacheResult, Pricing, SemanticCache
@@ -91,9 +93,33 @@ async def prune_periodically(cache: SemanticCache, interval: float) -> None:
                 log.info("dropped %d expired entries from the index", removed)
 
 
-def create_app(cache: SemanticCache | None = None, prune_interval: float | None = None) -> FastAPI:
+bearer = HTTPBearer(auto_error=False, description="The value of CACHE_API_KEY")
+
+
+async def require_api_key(
+    request: Request, creds: HTTPAuthorizationCredentials | None = Depends(bearer)
+) -> None:
+    """Let the request through only with the right key, when one is configured."""
+    expected: str = request.app.state.api_key
+    if not expected:
+        return
+    given = creds.credentials if creds else ""
+    # compare_digest takes the same time wherever the strings differ, so timing gives nothing away.
+    if not hmac.compare_digest(given.encode(), expected.encode()):
+        raise HTTPException(status_code=401, detail="missing or wrong API key",
+                            headers={"WWW-Authenticate": "Bearer"})
+
+
+def create_app(
+    cache: SemanticCache | None = None, prune_interval: float | None = None, api_key: str | None = None
+) -> FastAPI:
+    """`api_key=None` reads CACHE_API_KEY from the settings; `""` turns the check off."""
+
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        app.state.api_key = get_settings().cache_api_key if api_key is None else api_key
+        if not app.state.api_key:
+            log.warning("CACHE_API_KEY is not set: anyone who can reach this server can use and clear the cache")
         app.state.cache = cache or build_cache(get_settings())
         loaded = await app.state.cache.rebuild_index()
         log.info("semantic cache ready: %d entries loaded from Redis", loaded)
@@ -113,7 +139,9 @@ def create_app(cache: SemanticCache | None = None, prune_interval: float | None 
     def get_cache(request: Request) -> SemanticCache:
         return request.app.state.cache
 
-    @app.post("/v1/chat")
+    protected = [Depends(require_api_key)]
+
+    @app.post("/v1/chat", dependencies=protected)
     async def chat(body: ChatRequest, request: Request) -> CacheResult:
         try:
             return await get_cache(request).complete(
@@ -122,12 +150,12 @@ def create_app(cache: SemanticCache | None = None, prune_interval: float | None 
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    @app.get("/api/metrics")
+    @app.get("/api/metrics", dependencies=protected)  # its events include recent prompts
     async def metrics(request: Request, events: int = 100) -> dict:
         cache = get_cache(request)
         return {"summary": await cache.summary(), "events": await cache.store.events(min(events, 500))}
 
-    @app.delete("/api/cache")
+    @app.delete("/api/cache", dependencies=protected)
     async def clear_cache(request: Request, reset_metrics: bool = False) -> dict:
         cache = get_cache(request)
         deleted = await cache.clear()
@@ -135,7 +163,7 @@ def create_app(cache: SemanticCache | None = None, prune_interval: float | None 
             await cache.store.reset_metrics()
         return {"deleted_entries": deleted, "metrics_reset": reset_metrics}
 
-    @app.get("/healthz")
+    @app.get("/healthz")  # open on purpose, for container health checks; it shows only counts
     async def healthz(request: Request) -> dict:
         cache = get_cache(request)
         stored, _ = await cache.store.count_entries()  # also proves Redis answers

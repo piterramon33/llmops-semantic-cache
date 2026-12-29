@@ -87,6 +87,13 @@ No OpenAI key? Set `EMBEDDER=hashing` to use an offline bag-of-words embedder. I
 | `GET` | `/dashboard` | Live dashboard, refreshes every 5 s |
 | `GET` | `/healthz` | Redis check, stored entries and index size |
 
+**API key.** Set `CACHE_API_KEY` before you put the service where others can reach it. Then `/v1/chat`, `/api/metrics` (its events include recent prompts) and `DELETE /api/cache` answer 401 unless the request sends `Authorization: Bearer <key>`. Without a key, anyone who reaches the server can spend your Claude credits, read recent prompts and clear the cache. The app logs a warning at startup when no key is set. `/healthz` and the dashboard page stay open: health checks need no key, and the dashboard asks for the key once and keeps it in the tab's session storage until the tab closes.
+
+```bash
+curl -H "Authorization: Bearer $CACHE_API_KEY" -H "content-type: application/json" \
+     -d '{"prompt": "What is semantic caching?"}' http://localhost:8000/v1/chat
+```
+
 Example response:
 
 ```json
@@ -122,6 +129,7 @@ All settings come from environment variables (see `.env.example`):
 | `VERIFIER_MODEL` / `VERIFIER_EFFORT` | `claude-haiku-5-5` / `low` | |
 | `VERIFIER_INPUT_PRICE_PER_MTOK` / `VERIFIER_OUTPUT_PRICE_PER_MTOK` | `0.10` / `0.50` | Claude Haiku 5.5 list prices for prompts up to 100K tokens. |
 | `REDIS_URL` | `redis://localhost:6379/0` | |
+| `CACHE_API_KEY` | empty | When set, chat, metrics and clearing the cache need `Authorization: Bearer <key>`. Empty leaves them open, so set it on any server others can reach. A long random value works: `python -c "import secrets; print(secrets.token_urlsafe(32))"`. |
 
 Claude calls enable server-side **refusal fallbacks** (`fallbacks="default"`). If a safety classifier declines a request, it is retried on a fallback model inside the same call. Savings are still priced at the configured model's rates.
 
@@ -131,7 +139,7 @@ Claude calls enable server-side **refusal fallbacks** (`fallbacks="default"`). I
 pytest -q
 ```
 
-The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, pruning expired entries from the index (nothing removed when Redis fails, emptied namespaces dropped, the loop surviving a failed sweep), metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), the exact-repeat shortcut (no embedding call, works while OpenAI is down, namespace-scoped, TTL, cleared with the cache), merging concurrent duplicates (one model call for five copies, different prompts kept apart, the leader failing, being cancelled or getting an uncacheable answer), falling back to the model when embeddings or Redis fail, storing answers for exact repeats while embeddings are down (kept out of FAISS and the index rebuild, TTL, cleared with the cache), counting stored entries (including exact-only ones, after expiry and after a restart), and the request shape sent to OpenAI and Anthropic.
+The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, pruning expired entries from the index (nothing removed when Redis fails, emptied namespaces dropped, the loop surviving a failed sweep), metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), the exact-repeat shortcut (no embedding call, works while OpenAI is down, namespace-scoped, TTL, cleared with the cache), merging concurrent duplicates (one model call for five copies, different prompts kept apart, the leader failing, being cancelled or getting an uncacheable answer), falling back to the model when embeddings or Redis fail, storing answers for exact repeats while embeddings are down (kept out of FAISS and the index rebuild, TTL, cleared with the cache), counting stored entries (including exact-only ones, after expiry and after a restart), the API key check (missing, wrong, wrong scheme or non-ASCII keys refused before Claude is called; health and the dashboard page left open), and the request shape sent to OpenAI and Anthropic.
 
 ### Live check
 
@@ -146,7 +154,7 @@ python scripts/live_check.py --fakeredis                          # no Redis ser
 python scripts/live_check.py --redis-url redis://localhost:6379/0  # a real Redis
 ```
 
-It needs `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`, from the environment or `.env`. It makes three short Claude calls at low effort, well under one cent in total, and stops before any call if a key is missing. It starts the app itself on port 8020 (`--port` to change it), writes under a key prefix of its own and deletes those keys at the end, so an existing cache is left alone. With `--fakeredis`, Redis's own expiry and eviction are fakeredis's, so use a real Redis to check those.
+It needs `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`, from the environment or `.env`. It makes three short Claude calls at low effort, well under one cent in total, and stops before any call if a key is missing. It starts the app itself on port 8020 (`--port` to change it), runs it with a random `CACHE_API_KEY` of its own (so the key check is exercised too), writes under a key prefix of its own and deletes those keys at the end, so an existing cache is left alone. With `--fakeredis`, Redis's own expiry and eviction are fakeredis's, so use a real Redis to check those.
 
 ## Limits and next steps
 

@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import socket
 import subprocess
 import sys
@@ -87,11 +88,12 @@ class App:
     def __init__(self, port: int, env_file: Path, log_dir: Path) -> None:
         self.port, self.env_file, self.log_dir = port, env_file, log_dir
         self.base = f"http://127.0.0.1:{port}"
+        self.api_key = secrets.token_urlsafe(24)  # the app runs with this key, so the auth check is exercised too
         self.proc: subprocess.Popen | None = None
         self.log_path: Path | None = None
 
     def start(self, label: str, settings: dict[str, str], timeout: float) -> bool:
-        env = {**read_env_file(self.env_file), **os.environ, **settings}
+        env = {**read_env_file(self.env_file), **os.environ, **settings, "CACHE_API_KEY": self.api_key}
         env.pop("PYTHONDONTWRITEBYTECODE", None)
         self.log_path = self.log_dir / f"app_{label}.log"
         log = self.log_path.open("w", encoding="utf-8")
@@ -129,12 +131,14 @@ class App:
         return "\n".join(self.log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
 
     def get(self, path: str, timeout: float = 30) -> dict:
-        with urllib.request.urlopen(self.base + path, timeout=timeout) as r:
+        req = urllib.request.Request(self.base + path, headers={"authorization": f"Bearer {self.api_key}"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.load(r)
 
     def chat(self, prompt: str) -> dict:
         req = urllib.request.Request(self.base + "/v1/chat", data=json.dumps({"prompt": prompt}).encode(),
-                                     headers={"content-type": "application/json"}, method="POST")
+                                     headers={"content-type": "application/json",
+                                              "authorization": f"Bearer {self.api_key}"}, method="POST")
         with urllib.request.urlopen(req, timeout=180) as r:
             body = json.load(r)
         shown = {k: body.get(k) for k in ("cached", "cache_error", "verification", "cost_usd", "latency_ms")}
