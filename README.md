@@ -83,11 +83,24 @@ No OpenAI key? Set `EMBEDDER=hashing` to use an offline bag-of-words embedder. I
 |---|---|---|
 | `POST` | `/v1/chat` | `{"prompt": "..."}` or `{"messages": [...]}`, plus optional `system`, `threshold` (per-request override) and `bypass_cache` |
 | `GET` | `/api/metrics` | Summary (hit rate, saved / net saved USD, spend, latency) and recent request events |
+| `GET` | `/metrics` | The same counters in the Prometheus text format, for Prometheus, Grafana Agent and the like |
 | `DELETE` | `/api/cache?reset_metrics=true` | Drop all cached entries (and optionally the counters) |
 | `GET` | `/dashboard` | Live dashboard, refreshes every 5 s |
 | `GET` | `/healthz` | Redis check, stored entries and index size |
 
-**API key.** Set `CACHE_API_KEY` before you put the service where others can reach it. Then `/v1/chat`, `/api/metrics` (its events include recent prompts) and `DELETE /api/cache` answer 401 unless the request sends `Authorization: Bearer <key>`. Without a key, anyone who reaches the server can spend your Claude credits, read recent prompts and clear the cache. The app logs a warning at startup when no key is set. `/healthz` and the dashboard page stay open: health checks need no key, and the dashboard asks for the key once and keeps it in the tab's session storage until the tab closes.
+**API key.** Set `CACHE_API_KEY` before you put the service where others can reach it. Then `/v1/chat`, `/api/metrics` (its events include recent prompts), `/metrics` and `DELETE /api/cache` answer 401 unless the request sends `Authorization: Bearer <key>`. Without a key, anyone who reaches the server can spend your Claude credits, read recent prompts and clear the cache. The app logs a warning at startup when no key is set. `/healthz` and the dashboard page stay open: health checks need no key, and the dashboard asks for the key once and keeps it in the tab's session storage until the tab closes.
+
+**Prometheus.** `GET /metrics` exports the counters behind the dashboard: requests, lookups, hits, misses, verifier rejections, merged duplicates, answers not stored, dollars saved and spent (model, embeddings, hit checks), tokens saved, hit and miss latency (as summaries, in seconds), stored and exact-only entries, the vectors in this process's index, the threshold and the model. Names start with `semcache_`. The hit rate is `rate(semcache_hits_total[5m]) / rate(semcache_lookups_total[5m])`. The counters live in Redis, so every replica reports the same totals. `DELETE /api/cache?reset_metrics=true` sets them back to zero, which Prometheus treats as a counter reset. With `CACHE_API_KEY` set, the scraper needs the key too:
+
+```yaml
+scrape_configs:
+  - job_name: semantic-cache
+    metrics_path: /metrics
+    authorization:
+      credentials_file: /etc/prometheus/cache_api_key  # holds the CACHE_API_KEY value
+    static_configs:
+      - targets: ["cache:8000"]
+```
 
 ```bash
 curl -H "Authorization: Bearer $CACHE_API_KEY" -H "content-type: application/json" \
@@ -139,7 +152,7 @@ Claude calls enable server-side **refusal fallbacks** (`fallbacks="default"`). I
 pytest -q
 ```
 
-The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, pruning expired entries from the index (nothing removed when Redis fails, emptied namespaces dropped, the loop surviving a failed sweep), metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), the exact-repeat shortcut (no embedding call, works while OpenAI is down, namespace-scoped, TTL, cleared with the cache), merging concurrent duplicates (one model call for five copies, different prompts kept apart, the leader failing, being cancelled or getting an uncacheable answer), falling back to the model when embeddings or Redis fail, storing answers for exact repeats while embeddings are down (kept out of FAISS and the index rebuild, TTL, cleared with the cache), counting stored entries (including exact-only ones, after expiry and after a restart), the API key check (missing, wrong, wrong scheme or non-ASCII keys refused before Claude is called; health and the dashboard page left open), and the request shape sent to OpenAI and Anthropic.
+The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, pruning expired entries from the index (nothing removed when Redis fails, emptied namespaces dropped, the loop surviving a failed sweep), metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), the exact-repeat shortcut (no embedding call, works while OpenAI is down, namespace-scoped, TTL, cleared with the cache), merging concurrent duplicates (one model call for five copies, different prompts kept apart, the leader failing, being cancelled or getting an uncacheable answer), falling back to the model when embeddings or Redis fail, storing answers for exact repeats while embeddings are down (kept out of FAISS and the index rebuild, TTL, cleared with the cache), counting stored entries (including exact-only ones, after expiry and after a restart), the Prometheus export (read back with the official parser: values after a miss and a hit, types, every stored counter exported, reset, key, small dollar amounts, label escaping), the API key check (missing, wrong, wrong scheme or non-ASCII keys refused before Claude is called; health and the dashboard page left open), and the request shape sent to OpenAI and Anthropic.
 
 ### Live check
 

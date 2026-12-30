@@ -10,10 +10,11 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, RedirectResponse
+from fastapi.responses import FileResponse, RedirectResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, model_validator
 
+from . import prometheus
 from .cache import CacheResult, Pricing, SemanticCache
 from .config import Settings, get_settings
 
@@ -154,6 +155,11 @@ def create_app(
     async def metrics(request: Request, events: int = 100) -> dict:
         cache = get_cache(request)
         return {"summary": await cache.summary(), "events": await cache.store.events(min(events, 500))}
+
+    @app.get("/metrics", dependencies=protected, response_class=Response)
+    async def prometheus_metrics(request: Request) -> Response:
+        """The same counters in the Prometheus text format, for a scraper."""
+        return Response(await prometheus.render(get_cache(request)), media_type=prometheus.CONTENT_TYPE)
 
     @app.delete("/api/cache", dependencies=protected)
     async def clear_cache(request: Request, reset_metrics: bool = False) -> dict:
