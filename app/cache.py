@@ -7,10 +7,12 @@ import hashlib
 import json
 import logging
 import time
+from collections.abc import AsyncIterator, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 
 from .embeddings import Embedder
-from .llm import LLMClient
+from .llm import LLMClient, LLMResult
 from .store import CacheEntry, RedisStore
 from .vector_index import VectorIndex
 from .verifier import HitVerifier
@@ -56,6 +58,35 @@ class CacheResult:
     verification: str | None = None
     # True when an identical request was already in flight and this one reused its answer.
     coalesced: bool = False
+
+
+async def _run_to_completion(coro):
+    """Await coro, letting it finish even if the caller is cancelled while it runs.
+
+    The caller still sees the cancellation; the work goes on in the background. Its own errors are
+    logged there rather than left as an unretrieved task exception.
+    """
+    task = asyncio.ensure_future(coro)
+
+    def _log_error(t: asyncio.Task) -> None:
+        if not t.cancelled() and t.exception() is not None:
+            log.warning("finishing a request after its client left failed (%s)", t.exception())
+
+    task.add_done_callback(_log_error)
+    return await asyncio.shield(task)
+
+
+def _shareable(result: CacheResult) -> bool:
+    """Whether identical requests waiting on this one may take its answer as a hit.
+
+    Only answers the cache would serve later count: hits, and finished misses the leader stored or
+    tried to store (the store itself failing doesn't make the answer worse). A finished answer it
+    chose not to store, such as one a fallback model completed after a refusal partway through a
+    stream, is not shared either; each waiting request then asks the model itself.
+    """
+    if result.stop_reason != "end_turn":
+        return False
+    return result.cached or result.entry_id is not None or result.cache_error is not None
 
 
 def cache_namespace(model: str, system: str | None, history: list[dict]) -> str:
@@ -138,23 +169,65 @@ class SemanticCache:
             return entry, score
         return None
 
+    async def complete_stream(
+        self,
+        messages: list[dict],
+        system: str | None = None,
+        threshold: float | None = None,
+        bypass_cache: bool = False,
+    ) -> AsyncIterator[tuple[str, object]]:
+        """Answer a request as it is written: yields ("start", {"cached": bool}), then
+        ("delta", text) one or more times, then ("done", CacheResult).
+
+        A miss streams Claude's text as it arrives. A hit, or a request that shares an identical
+        in-flight request's answer, sends the whole answer in one delta. Errors are raised, as from
+        complete(). Closing the generator early (the client went away) cancels the request: the
+        model call stops and nothing is stored.
+        """
+        queue: asyncio.Queue[str | None] = asyncio.Queue()
+        task = asyncio.create_task(
+            self.complete(messages, system, threshold, bypass_cache, on_text=queue.put_nowait)
+        )
+        task.add_done_callback(lambda _: queue.put_nowait(None))  # tells the loop below to stop
+        started = False
+        try:
+            while (text := await queue.get()) is not None:
+                if not started:
+                    started = True
+                    yield "start", {"cached": False}
+                yield "delta", text
+            result = task.result()  # raises the request's error, if any
+            if not started:
+                yield "start", {"cached": result.cached}
+                if result.response:
+                    yield "delta", result.response
+            yield "done", result
+        finally:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+
     async def complete(
         self,
         messages: list[dict],
         system: str | None = None,
         threshold: float | None = None,
         bypass_cache: bool = False,
+        on_text: Callable[[str], None] | None = None,
     ) -> CacheResult:
         """Answer a request, merging identical requests that arrive while one is still in flight.
 
         Without this, N copies of a new prompt arriving together would each miss and each call the
         model. Now the first one (the leader) does the work and the others wait for its answer. The
         map is per process, like the FAISS index, which is why the service runs a single worker.
+
+        With on_text, a miss streams the model's text to it as it is written; see complete_stream().
         """
         if not messages or messages[-1].get("role") != "user":
             raise ValueError("messages must end with a user turn")
         if bypass_cache:
-            return await self._complete(messages, system, threshold, bypass_cache)
+            return await self._complete(messages, system, threshold, bypass_cache, on_text)
 
         # The threshold is part of the key: a stricter request must not get an answer from a looser match.
         key = (
@@ -167,15 +240,15 @@ class SemanticCache:
             started = time.perf_counter()
             await asyncio.wait({leader})  # never raises the leader's error into this request
             shared = None if leader.cancelled() or leader.exception() else leader.result()
-            if shared is not None and shared.stop_reason == "end_turn":
+            if shared is not None and _shareable(shared):
                 return await self._serve_shared(shared, messages[-1]["content"], started)
             # The leader failed or got an answer that isn't shareable (refusal, truncated): try ourselves.
-            return await self._complete(messages, system, threshold, bypass_cache)
+            return await self._complete(messages, system, threshold, bypass_cache, on_text)
 
         future: asyncio.Future = asyncio.get_running_loop().create_future()
         self._inflight[key] = future
         try:
-            result = await self._complete(messages, system, threshold, bypass_cache)
+            result = await self._complete(messages, system, threshold, bypass_cache, on_text)
         except asyncio.CancelledError:
             future.cancel()
             raise
@@ -225,6 +298,7 @@ class SemanticCache:
         system: str | None,
         threshold: float | None,
         bypass_cache: bool,
+        on_text: Callable[[str], None] | None = None,
     ) -> CacheResult:
         started = time.perf_counter()
         threshold = self.threshold if threshold is None else threshold
@@ -278,47 +352,70 @@ class SemanticCache:
 
         # Step 04: miss -> call the model, then store embedding + response.
         # Model errors are not the cache's to hide: they propagate to the caller as they would without it.
-        result = await self.llm.complete(system, messages)
-        llm_cost = self.pricing.llm_cost(result.input_tokens, result.output_tokens)
-        entry_id = None
-        # Without an embedding (OpenAI down) the answer is still stored, for exact repeats only:
-        # it goes to Redis with its exact-repeat key but not into FAISS.
-        vector = embedding.vector if embedding is not None else None
-        if result.stop_reason == "end_turn" and result.text.strip():
-            try:
-                new_id = await self.store.next_id()
-                await self.store.save_entry(CacheEntry(
-                    id=new_id, namespace=namespace, prompt=prompt, response=result.text, model=result.model,
-                    input_tokens=result.input_tokens, output_tokens=result.output_tokens, cost_usd=llm_cost,
-                    created_at=time.time(), embedding=vector,
-                ))
-                if vector is not None:
-                    self.index.add(namespace, new_id, vector)
-                entry_id = new_id
-            except Exception as exc:  # noqa: BLE001
-                cache_error = cache_error or f"cache store failed: {type(exc).__name__}"
-                log.warning("could not store the answer in the cache (%s)", exc)
-        else:
-            log.info("not caching response with stop_reason=%s", result.stop_reason)
+        result = await self._call_model(system, messages, on_text)
 
-        latency = (time.perf_counter() - started) * 1000
-        cost = llm_cost + embedding_cost + verify_cost
-        await self._record(
-            counters={"requests": 1, "lookups": int(looked_up), "misses": 1, "bypassed": int(bypass_cache),
-                      "not_stored": int(entry_id is None), "degraded": int(cache_error is not None),
-                      "rejected": int(verification == "rejected")},
-            amounts={"llm_spend_usd": llm_cost, "embedding_spend_usd": embedding_cost,
-                     "verify_spend_usd": verify_cost, "miss_latency_ms_total": latency},
-            event={"hit": False, "similarity": None, "saved_usd": 0.0, "cost_usd": cost,
-                   "latency_ms": round(latency, 1), "prompt": prompt[:120], "cache_error": cache_error,
-                   "verification": verification},
-        )
-        return CacheResult(
-            response=result.text, cached=False, similarity=None, matched_prompt=None, model=result.model,
-            stop_reason=result.stop_reason, input_tokens=result.input_tokens, output_tokens=result.output_tokens,
-            cost_usd=cost, saved_usd=0.0, latency_ms=latency, entry_id=entry_id,
-            cache_error=cache_error, verification=verification,
-        )
+        # The answer is complete and paid for, so storing and counting it runs to the end even
+        # if the client goes away now: no Redis entry without its FAISS row, no uncounted spend.
+        async def finish() -> CacheResult:
+            nonlocal cache_error
+            llm_cost = self.pricing.llm_cost(result.input_tokens, result.output_tokens)
+            entry_id = None
+            # Without an embedding (OpenAI down) the answer is still stored, for exact repeats only:
+            # it goes to Redis with its exact-repeat key but not into FAISS.
+            vector = embedding.vector if embedding is not None else None
+            if result.stop_reason == "end_turn" and result.text.strip() and result.cacheable:
+                try:
+                    new_id = await self.store.next_id()
+                    await self.store.save_entry(CacheEntry(
+                        id=new_id, namespace=namespace, prompt=prompt, response=result.text, model=result.model,
+                        input_tokens=result.input_tokens, output_tokens=result.output_tokens, cost_usd=llm_cost,
+                        created_at=time.time(), embedding=vector,
+                    ))
+                    if vector is not None:
+                        self.index.add(namespace, new_id, vector)
+                    entry_id = new_id
+                except Exception as exc:  # noqa: BLE001
+                    cache_error = cache_error or f"cache store failed: {type(exc).__name__}"
+                    log.warning("could not store the answer in the cache (%s)", exc)
+            else:
+                log.info("not caching response with stop_reason=%s cacheable=%s", result.stop_reason, result.cacheable)
+
+            latency = (time.perf_counter() - started) * 1000
+            cost = llm_cost + embedding_cost + verify_cost
+            await self._record(
+                counters={"requests": 1, "lookups": int(looked_up), "misses": 1, "bypassed": int(bypass_cache),
+                          "not_stored": int(entry_id is None), "degraded": int(cache_error is not None),
+                          "rejected": int(verification == "rejected")},
+                amounts={"llm_spend_usd": llm_cost, "embedding_spend_usd": embedding_cost,
+                         "verify_spend_usd": verify_cost, "miss_latency_ms_total": latency},
+                event={"hit": False, "similarity": None, "saved_usd": 0.0, "cost_usd": cost,
+                       "latency_ms": round(latency, 1), "prompt": prompt[:120], "cache_error": cache_error,
+                       "verification": verification},
+            )
+            return CacheResult(
+                response=result.text, cached=False, similarity=None, matched_prompt=None, model=result.model,
+                stop_reason=result.stop_reason, input_tokens=result.input_tokens, output_tokens=result.output_tokens,
+                cost_usd=cost, saved_usd=0.0, latency_ms=latency, entry_id=entry_id,
+                cache_error=cache_error, verification=verification,
+            )
+
+        return await _run_to_completion(finish())
+
+    async def _call_model(self, system: str | None, messages: list[dict],
+                          on_text: Callable[[str], None] | None) -> LLMResult:
+        """Step 04: ask the model, streaming its text to on_text when the client can stream."""
+        stream = getattr(self.llm, "stream", None)
+        if on_text is None or stream is None:
+            return await self.llm.complete(system, messages)
+        result: LLMResult | None = None
+        async for item in stream(system, messages):
+            if isinstance(item, LLMResult):
+                result = item
+            else:
+                on_text(item)
+        if result is None:
+            raise RuntimeError("the model stream ended without a final message")
+        return result
 
     async def _serve_hit(self, entry: CacheEntry, score: float, prompt: str, started: float,
                          embedding_cost: float, verify_cost: float, verification: str | None) -> CacheResult:

@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, RedirectResponse, Response
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field, model_validator
 
@@ -33,6 +36,7 @@ class ChatRequest(BaseModel):
     system: str | None = None
     threshold: float | None = Field(default=None, ge=0.0, le=1.0, description="Override the similarity threshold")
     bypass_cache: bool = False
+    stream: bool = Field(default=False, description="Send the answer as server-sent events while it is written")
 
     @model_validator(mode="after")
     def _one_input(self) -> "ChatRequest":
@@ -94,6 +98,46 @@ async def prune_periodically(cache: SemanticCache, interval: float) -> None:
                 log.info("dropped %d expired entries from the index", removed)
 
 
+def sse(event: str, data) -> str:
+    """One server-sent event. The data is JSON, so newlines in the text can't break the framing."""
+    if event == "delta":
+        data = {"text": data}
+    return f"event: {event}\ndata: {json.dumps(jsonable_encoder(data), ensure_ascii=False)}\n\n"
+
+
+async def _stream_chat(events: AsyncIterator[tuple[str, object]]) -> StreamingResponse:
+    """Answer POST /v1/chat with stream: true as server-sent events: start, delta..., done.
+
+    The first event is read before the response starts, so a bad request still gets a 422 and a
+    model error before any text gets the same error status as without streaming. A model error
+    after text has gone out can no longer change the status, so it arrives as an error event.
+    """
+    try:
+        first = await anext(events)
+    except ValueError as exc:
+        await events.aclose()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except BaseException:
+        await events.aclose()
+        raise
+
+    async def body() -> AsyncIterator[str]:
+        try:
+            event, data = first
+            yield sse(event, data)
+            async for event, data in events:
+                yield sse(event, data)
+        except Exception as exc:  # noqa: BLE001 - the status line has already been sent
+            log.warning("streamed chat failed after it started (%s)", exc)
+            yield sse("error", {"detail": f"{type(exc).__name__}: {exc}"})
+        finally:
+            # Also runs when the client goes away mid-stream: stops the model call and stores nothing.
+            await events.aclose()
+
+    return StreamingResponse(body(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
 bearer = HTTPBearer(auto_error=False, description="The value of CACHE_API_KEY")
 
 
@@ -144,10 +188,12 @@ def create_app(
 
     @app.post("/v1/chat", dependencies=protected)
     async def chat(body: ChatRequest, request: Request) -> CacheResult:
+        cache = get_cache(request)
+        args = dict(system=body.system, threshold=body.threshold, bypass_cache=body.bypass_cache)
+        if body.stream:
+            return await _stream_chat(cache.complete_stream(body.as_messages(), **args))
         try:
-            return await get_cache(request).complete(
-                body.as_messages(), system=body.system, threshold=body.threshold, bypass_cache=body.bypass_cache
-            )
+            return await cache.complete(body.as_messages(), **args)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 

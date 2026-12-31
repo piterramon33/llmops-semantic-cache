@@ -81,7 +81,7 @@ No OpenAI key? Set `EMBEDDER=hashing` to use an offline bag-of-words embedder. I
 
 | Method | Path | Purpose |
 |---|---|---|
-| `POST` | `/v1/chat` | `{"prompt": "..."}` or `{"messages": [...]}`, plus optional `system`, `threshold` (per-request override) and `bypass_cache` |
+| `POST` | `/v1/chat` | `{"prompt": "..."}` or `{"messages": [...]}`, plus optional `system`, `threshold` (per-request override), `bypass_cache` and `stream` |
 | `GET` | `/api/metrics` | Summary (hit rate, saved / net saved USD, spend, latency) and recent request events |
 | `GET` | `/metrics` | The same counters in the Prometheus text format, for Prometheus, Grafana Agent and the like |
 | `DELETE` | `/api/cache?reset_metrics=true` | Drop all cached entries (and optionally the counters) |
@@ -126,6 +126,34 @@ Example response:
 
 `verification` is `"passed"` (Haiku confirmed the match), `"skipped_exact"` (same prompt text), `"rejected"` (Haiku said no, so Claude answered) or `null` (no candidate was checked).
 
+**Streaming.** With `"stream": true` the answer comes back as server-sent events (`text/event-stream`), so a chat UI can show it as Claude writes it:
+
+```bash
+curl -N -H "Authorization: Bearer $CACHE_API_KEY" -H "content-type: application/json" \
+     -d '{"prompt": "What is semantic caching?", "stream": true}' http://localhost:8000/v1/chat
+```
+
+```text
+event: start
+data: {"cached": false}
+
+event: delta
+data: {"text": "Semantic caching "}
+
+event: delta
+data: {"text": "reduces cost and latency by ..."}
+
+event: done
+data: {"response": "Semantic caching reduces cost and latency by ...", "cached": false, ...}
+```
+
+- `start` says whether the answer comes from the cache. On a miss it is sent with the first text from Claude.
+- `delta` carries text. A hit, or a copy of a request that is already in flight, sends the whole answer in one `delta`.
+- `done` carries the same object as a request without `stream`, with cost, savings and `entry_id`.
+- `error` (`{"detail": "..."}`) is sent if Claude fails after text has gone out. An error before any text gets the same status code as without streaming, and a bad request still gets a 422.
+
+The answer is stored only when Claude finishes it (`end_turn`). If the client disconnects mid-answer, the Claude call is cancelled and nothing is stored. Its spend is not counted either, because the token counts only arrive at the end. If the client disconnects after Claude has finished, the answer is still stored and counted. If Claude's safety check declines partway through and the fallback model finishes the answer, the client gets the whole text, but it is not stored or shared with identical requests waiting on it: half of it comes from a declined attempt.
+
 ## Configuration
 
 All settings come from environment variables (see `.env.example`):
@@ -152,7 +180,7 @@ Claude calls enable server-side **refusal fallbacks** (`fallbacks="default"`). I
 pytest -q
 ```
 
-The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, pruning expired entries from the index (nothing removed when Redis fails, emptied namespaces dropped, the loop surviving a failed sweep), metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), the exact-repeat shortcut (no embedding call, works while OpenAI is down, namespace-scoped, TTL, cleared with the cache), merging concurrent duplicates (one model call for five copies, different prompts kept apart, the leader failing, being cancelled or getting an uncacheable answer), falling back to the model when embeddings or Redis fail, storing answers for exact repeats while embeddings are down (kept out of FAISS and the index rebuild, TTL, cleared with the cache), counting stored entries (including exact-only ones, after expiry and after a restart), the Prometheus export (read back with the official parser: values after a miss and a hit, types, every stored counter exported, reset, key, small dollar amounts, label escaping), the API key check (missing, wrong, wrong scheme or non-ASCII keys refused before Claude is called; health and the dashboard page left open), and the request shape sent to OpenAI and Anthropic.
+The suite runs with no API keys and no Redis server: it uses fakeredis, a deterministic embedder and fake SDK clients. It covers hits and misses, namespace scoping, threshold overrides, not caching refusals or truncated answers, TTL expiry, rebuilding the index after a restart, pruning expired entries from the index (nothing removed when Redis fails, emptied namespaces dropped, the loop surviving a failed sweep), metrics, the HTTP API, hit verification (passed, rejected, skipped for exact repeats, verifier failure), the exact-repeat shortcut (no embedding call, works while OpenAI is down, namespace-scoped, TTL, cleared with the cache), merging concurrent duplicates (one model call for five copies, different prompts kept apart, the leader failing, being cancelled or getting an uncacheable answer), falling back to the model when embeddings or Redis fail, storing answers for exact repeats while embeddings are down (kept out of FAISS and the index rebuild, TTL, cleared with the cache), counting stored entries (including exact-only ones, after expiry and after a restart), the Prometheus export (read back with the official parser: values after a miss and a hit, types, every stored counter exported, reset, key, small dollar amounts, label escaping), the API key check (missing, wrong, wrong scheme or non-ASCII keys refused before Claude is called; health and the dashboard page left open), streaming (a miss sent in pieces then stored, a hit in one piece, a client that disconnects midway or after the answer finished, errors before and after the first text, answers a fallback finished, merged requests while one streams, event framing with newlines in the text, the key), and the request shape sent to OpenAI and Anthropic, including where a fallback lands in a streamed answer.
 
 ### Live check
 
