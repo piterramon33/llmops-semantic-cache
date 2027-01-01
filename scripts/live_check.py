@@ -7,9 +7,11 @@ Three runs, each starting the app on its own:
   B. Embedding outage (OpenAI key replaced with an invalid one): a miss is still answered, an exact
      repeat comes from the cache, the hit rate counts the misses, and the answers are kept for exact
      repeats only.
-  C. Restart on B's data: the exact-only answers are still counted.
+  C. Restart on B's data: the exact-only answers are still counted. Then, with embeddings back, a
+     streamed answer (stream: true) arrives in several pieces, the final event carries the same
+     text, the answer is stored and indexed, and a repeat streams from the cache in one piece.
 
-It needs ANTHROPIC_API_KEY and OPENAI_API_KEY, from the environment or .env. It makes three short
+It needs ANTHROPIC_API_KEY and OPENAI_API_KEY, from the environment or .env. It makes four short
 Claude calls at low effort and a few embedding calls: well under one cent in total.
 
 It writes under a key prefix of its own and deletes those keys when it ends, so it leaves an
@@ -36,6 +38,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -75,6 +78,23 @@ def read_env_file(path: Path) -> dict[str, str]:
 def missing_keys(env_file: Path) -> list[str]:
     from_file = read_env_file(env_file)
     return [k for k in KEYS if not (os.environ.get(k) or from_file.get(k))]
+
+
+def read_sse(lines: Iterable[bytes]) -> Iterator[tuple[str, object]]:
+    """(event, data) for each server-sent event in a response body read line by line."""
+    event, data = "message", []
+    for raw in lines:
+        line = raw.decode("utf-8").rstrip("\r\n")
+        if not line:
+            if data:
+                yield event, json.loads("\n".join(data))
+            event, data = "message", []
+        elif line.startswith("event:"):
+            event = line[6:].strip()
+        elif line.startswith("data:"):
+            data.append(line[5:].removeprefix(" "))
+    if data:
+        yield event, json.loads("\n".join(data))
 
 
 def port_in_use(port: int) -> bool:
@@ -145,6 +165,23 @@ class App:
         print(f"    {prompt[:48]!r} -> {shown}", flush=True)
         return body
 
+    def chat_stream(self, prompt: str) -> list[tuple[str, object, float]]:
+        """POST /v1/chat with stream: true: each event, with the seconds since the request was sent."""
+        req = urllib.request.Request(self.base + "/v1/chat",
+                                     data=json.dumps({"prompt": prompt, "stream": True}).encode(),
+                                     headers={"content-type": "application/json",
+                                              "authorization": f"Bearer {self.api_key}"}, method="POST")
+        started = time.monotonic()
+        with urllib.request.urlopen(req, timeout=180) as r:
+            events = [(event, data, time.monotonic() - started) for event, data in read_sse(r)]
+        names = [event for event, _, _ in events]
+        pieces = names.count("delta")
+        first = next((t for event, _, t in events if event == "delta"), None)
+        when = f"first text after {first:.2f} s, " if first is not None else ""
+        last = f"{names[-1]} after {events[-1][2]:.2f} s" if events else "none"
+        print(f"    {prompt[:48]!r} streamed {pieces} piece{'' if pieces == 1 else 's'}: {when}last event {last}", flush=True)
+        return events
+
     def health(self) -> dict:
         h = self.get("/healthz")
         return {k: h.get(k) for k in ("cache_entries", "indexed_entries")}
@@ -188,6 +225,30 @@ def run_restart(app: App, check: Check) -> None:
     s, h = app.summary(), app.health()
     check(f"after a restart the exact-only answers are still counted {h}",
           h["cache_entries"] == 2 and s["exact_only_entries"] == 2)
+
+
+def run_stream(app: App, check: Check, tag: str) -> None:
+    prompt = f"In four short sentences, describe a lighthouse at night. (live check {tag})"
+    before = app.health()
+    events = app.chat_stream(prompt)
+    names = [event for event, _, _ in events]
+    errors = [data for event, data, _ in events if event == "error"]
+    deltas = [data["text"] for event, data, _ in events if event == "delta"]
+    done = next((data for event, data, _ in events if event == "done"), None)
+    check(f"miss streamed as start, several pieces of text, done (errors: {errors})",
+          names[:1] == ["start"] and events[0][1] == {"cached": False} and len(deltas) >= 2
+          and names[-1:] == ["done"] and not errors)
+    check("final event carries the streamed text, finished and stored",
+          done is not None and done["response"] == "".join(deltas) and not done["cached"]
+          and done["stop_reason"] == "end_turn" and done["entry_id"] is not None and done["cache_error"] is None)
+    h = app.health()
+    check(f"streamed answer counted and indexed {before} -> {h}",
+          h == {"cache_entries": before["cache_entries"] + 1, "indexed_entries": before["indexed_entries"] + 1})
+    repeat = app.chat_stream(prompt)
+    check("repeat streamed from the cache in one piece",
+          done is not None and [event for event, _, _ in repeat] == ["start", "delta", "done"]
+          and repeat[0][1] == {"cached": True} and repeat[1][1]["text"] == done["response"]
+          and repeat[2][1]["cached"])
 
 
 def start_fakeredis() -> tuple[str, object]:
@@ -256,10 +317,11 @@ def main(argv: list[str] | None = None) -> int:
             run_outage(app, check, tag)
         app.stop()
 
-        print("C. restart on B's data")
+        print("C. restart on B's data, then a streamed answer")
         restart = {**common, "REDIS_PREFIX": f"{prefix}-b"}
         if check("app started", app.start("C", restart, args.startup_timeout)):
             run_restart(app, check)
+            run_stream(app, check, tag)
     except Exception as exc:  # noqa: BLE001 - report and still clean up
         check(f"unexpected error: {type(exc).__name__}: {exc}", False)
         print(app.log_tail())

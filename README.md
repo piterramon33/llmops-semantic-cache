@@ -188,14 +188,14 @@ The suite runs with no API keys and no Redis server: it uses fakeredis, a determ
 
 1. **Answers expire.** With a 20-second TTL, a stored answer is counted and indexed, then leaves both.
 2. **Embedding outage.** With the OpenAI key swapped for an invalid one, a miss is still answered, an exact repeat comes from the cache, the hit rate counts the misses, and the answers are kept for exact repeats only.
-3. **Restart.** The answers from run 2 are still counted.
+3. **Restart, then streaming.** The answers from run 2 are still counted. Then, with embeddings back, a request with `"stream": true` arrives in several pieces, the final event carries the same text, the answer is stored and indexed, and a repeat streams from the cache in one piece.
 
 ```bash
 python scripts/live_check.py --fakeredis                          # no Redis server needed
 python scripts/live_check.py --redis-url redis://localhost:6379/0  # a real Redis
 ```
 
-It needs `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`, from the environment or `.env`. It makes three short Claude calls at low effort, well under one cent in total, and stops before any call if a key is missing. It starts the app itself on port 8020 (`--port` to change it), runs it with a random `CACHE_API_KEY` of its own (so the key check is exercised too), writes under a key prefix of its own and deletes those keys at the end, so an existing cache is left alone. With `--fakeredis`, Redis's own expiry and eviction are fakeredis's, so use a real Redis to check those.
+It needs `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`, from the environment or `.env`. It makes four short Claude calls at low effort, well under one cent in total, and stops before any call if a key is missing. It starts the app itself on port 8020 (`--port` to change it), runs it with a random `CACHE_API_KEY` of its own (so the key check is exercised too), writes under a key prefix of its own and deletes those keys at the end, so an existing cache is left alone. With `--fakeredis`, Redis's own expiry and eviction are fakeredis's, so use a real Redis to check those.
 
 ## Limits and next steps
 
