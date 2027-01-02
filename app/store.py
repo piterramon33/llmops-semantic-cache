@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import time
 from dataclasses import dataclass
 from typing import AsyncIterator
@@ -23,7 +24,8 @@ from typing import AsyncIterator
 import numpy as np
 from redis.asyncio import Redis
 
-COUNTERS = ("requests", "lookups", "hits", "misses", "bypassed", "not_stored", "degraded", "rejected", "coalesced")
+COUNTERS = ("requests", "lookups", "hits", "misses", "bypassed", "not_stored", "degraded", "rejected", "coalesced",
+            "rate_limited")
 AMOUNTS = (
     "saved_usd",
     "llm_spend_usd",
@@ -222,6 +224,25 @@ class RedisStore:
             created_at=float(_s(get("created_at")) or 0.0),
             embedding=embedding,
         )
+
+    # --- rate limit ---------------------------------------------------------
+    async def count_request(self, client: str, window_seconds: int = 60) -> tuple[int, int]:
+        """Count one request from `client` in the current fixed window.
+
+        Returns the requests counted so far in the window, this one included, and the seconds left
+        until the window ends. The counter lives in Redis, so every replica shares it.
+        """
+        now = time.time()
+        window = int(now // window_seconds)
+        key = self._key("ratelimit", client, window)
+        async with self.redis.pipeline(transaction=True) as pipe:
+            pipe.incr(key)
+            pipe.expire(key, window_seconds + 5)  # the window's key goes away on its own
+            count, _ = await pipe.execute()
+        return int(count), max(1, math.ceil((window + 1) * window_seconds - now))
+
+    async def record_rate_limited(self) -> None:
+        await self.redis.hincrby(self._key("metrics"), "rate_limited", 1)
 
     # --- metrics ------------------------------------------------------------
     async def record_event(self, counters: dict[str, int], amounts: dict[str, float], event: dict) -> None:

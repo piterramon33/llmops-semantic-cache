@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     # When set, /v1/chat, /api/metrics, /metrics and /api/cache need "Authorization: Bearer <key>".
     # Empty leaves them open: fine on your own machine, not on a server others can reach.
     cache_api_key: str = ""
+    # Chat requests one client (one IP address) may send per minute; over it, 429. 0 turns the limit off.
+    rate_limit_per_minute: int = Field(default=0, ge=0)
 
     # --- Embeddings (OpenAI) ----------------------------------------------
     # "openai" for production; "hashing" is an offline bag-of-words embedder for demos and tests.

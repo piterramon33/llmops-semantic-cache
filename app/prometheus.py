@@ -26,6 +26,7 @@ COUNTERS = (
     ("degraded", "degraded", "Requests answered without the cache because embeddings or Redis failed."),
     ("verifier_rejections", "rejected", "Similar cached answers the verifier rejected, so the model answered."),
     ("coalesced", "coalesced", "Requests that shared the answer of an identical request in flight."),
+    ("rate_limited", "rate_limited", "Chat requests refused with 429 because a client went over RATE_LIMIT_PER_MINUTE."),
     ("saved_usd", "saved_usd", "Model cost avoided by cache hits, in US dollars."),
     ("llm_spend_usd", "llm_spend_usd", "Spent on the model, in US dollars."),
     ("embedding_spend_usd", "embedding_spend_usd", "Spent on embeddings, in US dollars."),

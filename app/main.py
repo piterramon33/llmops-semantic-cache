@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -155,16 +156,46 @@ async def require_api_key(
                             headers={"WWW-Authenticate": "Bearer"})
 
 
+async def enforce_rate_limit(request: Request) -> None:
+    """Refuse a chat request with 429 once its client has sent more than the limit this minute.
+
+    The client is the request's IP address, hashed so Redis never holds it. Behind a reverse proxy,
+    run uvicorn with --proxy-headers and --forwarded-allow-ips so that address is the real client's.
+    If Redis can't count, the request goes through: a Redis blip must not turn everyone away.
+    """
+    limit: int = request.app.state.rate_limit
+    if not limit:
+        return
+    store = request.app.state.cache.store
+    address = request.client.host if request.client else "unknown"
+    try:
+        count, retry_after = await store.count_request(hashlib.sha256(address.encode()).hexdigest()[:16])
+    except Exception as exc:  # noqa: BLE001
+        log.warning("rate limit check failed (%s); letting the request through", exc)
+        return
+    if count <= limit:
+        return
+    with suppress(Exception):
+        await store.record_rate_limited()
+    raise HTTPException(status_code=429, headers={"Retry-After": str(retry_after)},
+                        detail=f"over the limit of {limit} chat requests per minute; retry in {retry_after} s")
+
+
 def create_app(
-    cache: SemanticCache | None = None, prune_interval: float | None = None, api_key: str | None = None
+    cache: SemanticCache | None = None, prune_interval: float | None = None, api_key: str | None = None,
+    rate_limit: int | None = None,
 ) -> FastAPI:
-    """`api_key=None` reads CACHE_API_KEY from the settings; `""` turns the check off."""
+    """`api_key=None` reads CACHE_API_KEY from the settings; `""` turns the check off.
+    `rate_limit=None` reads RATE_LIMIT_PER_MINUTE; `0` turns the limit off."""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         app.state.api_key = get_settings().cache_api_key if api_key is None else api_key
         if not app.state.api_key:
             log.warning("CACHE_API_KEY is not set: anyone who can reach this server can use and clear the cache")
+        app.state.rate_limit = get_settings().rate_limit_per_minute if rate_limit is None else rate_limit
+        if app.state.rate_limit:
+            log.info("chat limited to %d requests per minute per client", app.state.rate_limit)
         app.state.cache = cache or build_cache(get_settings())
         loaded = await app.state.cache.rebuild_index()
         log.info("semantic cache ready: %d entries loaded from Redis", loaded)
@@ -186,7 +217,8 @@ def create_app(
 
     protected = [Depends(require_api_key)]
 
-    @app.post("/v1/chat", dependencies=protected)
+    # The key check runs first, so requests without the key are refused before they are counted.
+    @app.post("/v1/chat", dependencies=[*protected, Depends(enforce_rate_limit)])
     async def chat(body: ChatRequest, request: Request) -> CacheResult:
         cache = get_cache(request)
         args = dict(system=body.system, threshold=body.threshold, bypass_cache=body.bypass_cache)
